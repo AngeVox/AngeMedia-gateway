@@ -95,7 +95,6 @@ jobs:
           tar czf "$skill" -C "$skill_stage" .
           ls -lh "$gateway" "$skill"
 
-      # fnOS FPK packages are built and signed locally on .2, then submitted to fnOS Developer Center.
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
