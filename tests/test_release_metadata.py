@@ -51,20 +51,21 @@ class ReleaseMetadataTest(unittest.TestCase):
         self.assertIn('"requirements.lock"', docker_workflow)
         self.assertIn('"requirements.txt"', docker_workflow)
 
-    def test_release_workflow_builds_verified_fnos_fpk_assets(self) -> None:
+    def test_release_workflow_publishes_source_without_building_fnos_fpk(self) -> None:
         release = _text(".github/workflows/release.yml")
-        self.assertIn('FNPACK_VERSION: "1.2.3"', release)
-        self.assertIn(
-            'FNPACK_LINUX_AMD64_SHA256: "54b97fa7b70968c4d05c79840f5daeff508957d0bb2062fdb0376d00d9615c93"',
-            release,
-        )
-        self.assertIn("static2.fnnas.com/fnpack/fnpack-", release)
-        self.assertIn("FNPACK_VERSION-linux-amd64", release)
-        self.assertIn("sha256sum --check", release)
-        self.assertIn("python packaging/fnos/AngeMedia/build.py", release)
-        self.assertIn("--output-dir dist/fnos", release)
-        self.assertIn("dist/fnos/*.fpk", release)
-        self.assertIn("dist/fnos/*.fpk.sha256", release)
+        for forbidden in (
+            "FNPACK_VERSION",
+            "FNPACK_LINUX_AMD64_SHA256",
+            "static2.fnnas.com/fnpack/",
+            "python packaging/fnos/AngeMedia/build.py",
+            "dist/fnos/*.fpk",
+            ".fpk.sha256",
+        ):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, release)
+        self.assertIn("angemedia-gateway-${{ github.ref_name }}.tar.gz", release)
+        self.assertIn("angemedia-skill-${{ github.ref_name }}.tar.gz", release)
+        self.assertIn("softprops/action-gh-release@v2", release)
 
     def test_fnos_fresh_install_uses_local_queue_without_redis_app_dependency(self) -> None:
         manifest = _text("packaging/fnos/AngeMedia/manifest")
