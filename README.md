@@ -64,9 +64,11 @@ export PUBLIC_BASE_URL='https://media.example.com'
 docker compose up -d --build
 ```
 
-Set `PUBLIC_BASE_URL` to the address API clients use. For a reverse proxy, use its HTTPS address. For LAN access, use the host IP and published port, such as `http://192.168.1.10:9892`. Use `http://localhost:9892` for same-device access only. Compose requires this setting for new starts and upgrades. If you previously saved a public URL in Studio → System, update it to the same address and restart the Compose services. Studio → Diagnostics shows the generated file URL prefix.
+Set `PUBLIC_BASE_URL` to the address API clients use. For a reverse proxy, use its HTTPS address. For LAN access, use the host IP and published port, such as `http://192.168.1.10:9892`. If the variable is unset or empty, Compose keeps the existing default of `http://localhost:9892`, so the missing variable does not block starts or upgrades. That address is only suitable for clients on the gateway host. Other devices, or installations using a different published port, should set an explicit URL in their Compose environment (for example, the `.env` file).
 
-Open Studio at `$PUBLIC_BASE_URL/studio`. From a different machine, set `GATEWAY_API_KEY`, then run the following with `curl` and `jq` after enabling a text-to-image provider and local output storage.
+If you previously saved a public URL in Studio → System, keep it consistent with the Compose setting. After changing the environment variable, run `docker compose up -d` to recreate the affected services. Studio → Diagnostics shows the effective generated-file URL prefix; check it before using the API from another device.
+
+Open Studio at the client-facing address with `/studio` appended. From a different machine, set `GATEWAY_API_KEY`, then run the following with `curl` and `jq` after enabling a text-to-image provider and local output storage.
 
 ```bash
 BASE=https://media.example.com

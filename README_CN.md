@@ -68,9 +68,11 @@ export PUBLIC_BASE_URL='https://media.example.com'
 docker compose up -d --build
 ```
 
-把 `PUBLIC_BASE_URL` 设成 API 客户端能访问的地址。通过反向代理访问时填外部 HTTPS 地址。局域网直连可以用 `http://192.168.1.10:9892`，端口应与宿主映射一致。只在网关本机访问时可填 `http://localhost:9892`。Compose 新装和升级都要求显式配置该变量。如果此前在 Studio → 系统保存过公开访问地址，也把它更新为同一个地址，并重启 Compose 服务。Studio → 诊断可查看实际生成文件地址前缀。
+把 `PUBLIC_BASE_URL` 设成 API 客户端能访问的地址。通过反向代理访问时填外部 HTTPS 地址。局域网直连可以用 `http://192.168.1.10:9892`，端口应与宿主映射一致。未设置或留空时，Compose 沿用原来的默认值 `http://localhost:9892`，不会因为缺少此变量而中断启动或升级。这个默认地址仅适合网关本机访问。如果从其他设备访问或修改过宿主映射端口，请在 Compose 环境变量中（例如 `.env` 文件）明确填写客户端可访问的地址。
 
-浏览器打开 `$PUBLIC_BASE_URL/studio`。启用文生图渠道和本地保存后，在另一台机器设置 `GATEWAY_API_KEY`，用 `curl` 和 `jq` 验证出图和下载。
+如果之前在 Studio → 系统保存过公开访问地址，请与 Compose 中的地址保持一致。修改环境变量后执行 `docker compose up -d`，使受影响的服务重新创建。Studio → 诊断可查看当前生成文件地址的实际前缀；从其他设备调用 API 前建议先核对。
+
+浏览器打开客户端可访问的地址，并在末尾加上 `/studio`。启用文生图渠道和本地保存后，在另一台机器设置 `GATEWAY_API_KEY`，用 `curl` 和 `jq` 验证出图和下载。
 
 ```bash
 BASE=https://media.example.com
