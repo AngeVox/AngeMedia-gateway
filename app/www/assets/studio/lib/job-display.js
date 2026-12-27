@@ -33,7 +33,7 @@ export function displayJobProviderStatus(value) {
 
 export function displayJobEventType(value) {
   const key = String(value || '').toLowerCase();
-  if (key === 'image_task_late_receipt') return t('jobs.event.' + key);
+  if (['image_task_late_receipt', 'job_canceled_before_start'].includes(key)) return t('jobs.event.' + key);
   return label('events', value);
 }
 

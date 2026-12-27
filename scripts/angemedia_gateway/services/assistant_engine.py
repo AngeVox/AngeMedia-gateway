@@ -21,7 +21,7 @@ from ..assistant_async import settle_on_cancel
 from ..assistant_checkpoints import open_run_checkpoints
 from ..assistant_engine_payloads import EngineFailure, EnginePayloadPolicy
 from ..assistant_execution import RunResult
-from ..assistant_runtime_contract import RunBudgetExceeded, RunLeaseLost
+from ..assistant_runtime_contract import UNLIMITED_CALLS, RunBudgetExceeded, RunLeaseLost
 from ..outbound_http import outbound_client
 from .assistant_config_service import resolve_assistant_runtime
 from .assistant_conversation import CONVERSATION_POLICY
@@ -145,8 +145,9 @@ class AssistantEngine:
                         context_schema=self.context_schema,
                         middleware=[RuntimeMiddleware(context, policy, self.tools, tool_timeout=self.tool_timeout,
                             model_timeout=self.model_timeout, authorizer=self.authorizer)], checkpointer=saver)
+                    # 普通聊天由停止、时限和上下文预算控制，不受 LangGraph 默认步数限制。
                     config = {"configurable": {"thread_id": context.lease.run_id, "checkpoint_ns": ""},
-                              "recursion_limit": 64, "callbacks": []}
+                              "recursion_limit": UNLIMITED_CALLS, "callbacks": []}
                     existing = await saver.aget_tuple(config)
                     value = None
                     if existing is None:

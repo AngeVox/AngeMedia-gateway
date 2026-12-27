@@ -79,6 +79,7 @@ def compose_env(args: argparse.Namespace) -> dict[str, str]:
         "ADMIN_DEFAULT_PASSWORD": ADMIN_PASSWORD,
         "GATEWAY_API_KEY": GATEWAY_KEY,
         "QUEUE_SMOKE_HOST_PORT": str(args.port),
+        "PUBLIC_BASE_URL": f"http://localhost:{args.port}",
         "QUEUE_SMOKE_FAKE_PROVIDERS": "true",
         "BUILTIN_PROVIDER_SILICONFLOW_ENABLED": "false",
         "BUILTIN_PROVIDER_MODELSCOPE_ENABLED": "false",

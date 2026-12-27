@@ -5,7 +5,8 @@ import json
 from typing import Any
 from uuid import UUID, uuid5
 
-from .assistant_sanitizer import runtime_payload, sanitize_assistant_text
+from .assistant_runtime_contract import UNLIMITED_CALLS
+from .assistant_sanitizer import runtime_payload, sanitize_assistant_answer
 
 RUN_FIELDS = (
     "id", "session_id", "status", "created_at", "updated_at", "started_at", "completed_at",
@@ -14,11 +15,15 @@ RUN_FIELDS = (
 
 
 def public_run(run: dict[str, Any], answer: str | None) -> dict[str, Any]:
-    return {**{key: run[key] for key in RUN_FIELDS},
+    result = {key: run[key] for key in RUN_FIELDS}
+    for key in ("max_model_calls", "max_tool_calls"):
+        if result[key] == UNLIMITED_CALLS:
+            result[key] = None
+    return {**result,
             "user_message_id": uuid5(UUID(run['id']), 'user').hex,
             "assistant_message_id": uuid5(UUID(run['id']), 'assistant').hex,
             "output": json.loads(runtime_payload(json.loads(run["output_json"]))),
-            "answer": sanitize_assistant_text(answer, limit=8000) if answer is not None else None}
+            "answer": sanitize_assistant_answer(answer) if answer is not None else None}
 
 
 def public_event(row) -> dict[str, Any]:

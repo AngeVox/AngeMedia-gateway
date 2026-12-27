@@ -64,13 +64,22 @@ curl http://localhost:9890/health
 export ADMIN_USERNAME=admin
 export ADMIN_DEFAULT_PASSWORD='换成足够长的随机密码'
 export GATEWAY_API_KEY='换成足够长的随机网关密钥'
+export PUBLIC_BASE_URL='https://media.example.com'
 docker compose up -d --build
 ```
 
-打开 Web Studio：
+把 `PUBLIC_BASE_URL` 设成 API 客户端能访问的地址。通过反向代理访问时填外部 HTTPS 地址。局域网直连可以用 `http://192.168.1.10:9892`，端口应与宿主映射一致。只在网关本机访问时可填 `http://localhost:9892`。Compose 新装和升级都要求显式配置该变量。如果此前在 Studio → 系统保存过公开访问地址，也把它更新为同一个地址，并重启 Compose 服务。Studio → 诊断可查看实际生成文件地址前缀。
 
-```text
-http://localhost:9892/studio
+浏览器打开 `$PUBLIC_BASE_URL/studio`。启用文生图渠道和本地保存后，在另一台机器设置 `GATEWAY_API_KEY`，用 `curl` 和 `jq` 验证出图和下载。
+
+```bash
+BASE=https://media.example.com
+url=$(curl -fsS "$BASE/v1/images/generations" \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"A cat on a windowsill","response_format":"url"}' | jq -er '.data[0].url')
+case "$url" in "$BASE"/generated/*) ;; *) printf 'Unexpected media URL: %s\n' "$url" >&2; exit 1 ;; esac
+curl -fsS -H "Authorization: Bearer $GATEWAY_API_KEY" "$url" -o result.png
 ```
 
 运行数据通过命名卷挂载到容器内 `/app/state`、`/app/generated` 和 `/app/uploads`。

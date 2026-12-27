@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
+from ..db.connection import db_transaction
+
 from ..runtime import require_admin_auth
 from ..security import redact_secret_text, validate_task_id
 from ..job_sanitizer import sanitize_error_text, sanitize_job_value
@@ -20,6 +22,7 @@ from ..repositories.job_dispatches import list_job_dispatches, requeue_orphaned_
 from ..repositories.job_events import list_job_events
 from ..repositories.jobs import cleanup_jobs, count_jobs, get_job, list_jobs
 from ..services.video_polling import stored_provider_status
+from ..services.job_control import JobControlError, cancel_before_start, cancellation_reason, validate_job_version
 from ..services.layer_image_admission import LAYER_PURPOSE, is_layer_image_job
 from ..services.layer_image_files import discard_layer_files
 
@@ -280,7 +283,7 @@ def _dispatch_summary(job_id: str) -> dict[str, Any]:
     }
 
 
-def _job_detail(job: dict[str, Any]) -> dict[str, Any]:
+def _job_detail(job: dict[str, Any], cancel_reason: str | None) -> dict[str, Any]:
     assets = [
         safe for safe in (_safe_asset(item) for item in list_assets(job_id=str(job["id"]), limit=100, offset=0))
         if safe is not None
@@ -316,7 +319,7 @@ def _job_detail(job: dict[str, Any]) -> dict[str, Any]:
         "attempts": [_safe_attempt(item) for item in list_job_attempts(str(job["id"]))],
         "dispatch_summary": _dispatch_summary(str(job["id"])),
         "controls": {
-            "cancel": {"enabled": False, "reason": "cancel_not_enabled"},
+            "cancel": {"enabled": cancel_reason is None, "reason": cancel_reason, "job_version": job["version"]},
             "retry": {"enabled": False, "reason": "retry_not_enabled"},
         },
     }
@@ -377,14 +380,44 @@ def delete_layer_group(job_id: str) -> dict[str, Any]:
     return {"ok": True}
 
 
+def _job_detail_snapshot(job_id: str) -> dict[str, Any] | None:
+    with db_transaction() as conn:
+        job = get_job(job_id, conn=conn)
+        if job is None:
+            return None
+        reason = cancellation_reason(conn, job)
+    return _job_detail(job, reason)
+
+
 @router.get("/v1/jobs/{job_id}", dependencies=[Depends(require_admin_auth)])
 @router.get("/v1/admin/jobs/{job_id}", dependencies=[Depends(require_admin_auth)])
 async def get_job_endpoint(job_id: str) -> dict[str, Any]:
-    """查询单个 job 详情。"""
-    job = get_job(job_id)
-    if job is None:
+    detail = await asyncio.to_thread(_job_detail_snapshot, job_id)
+    if detail is None:
         raise HTTPException(status_code=404, detail="Job 不存在")
-    return {"data": _job_detail(job)}
+    return {"data": detail}
+
+
+@router.post("/v1/admin/jobs/{job_id}/cancel", dependencies=[Depends(require_admin_auth)])
+def cancel_job_endpoint(job_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    try:
+        validate_task_id(job_id)
+    except ValueError:
+        raise HTTPException(404, detail={"code": "job_not_found"}) from None
+    version = payload.get("job_version")
+    try:
+        if set(payload) != {"job_version"}:
+            raise JobControlError("invalid_job_version")
+        validate_job_version(version)
+        with db_transaction(immediate=True) as conn:
+            job = get_job(job_id, conn=conn)
+            if job is None:
+                raise HTTPException(404, detail={"code": "job_not_found"})
+            changed, canceled = cancel_before_start(conn, job, version)
+    except JobControlError as exc:
+        status = 422 if exc.code == "invalid_job_version" else 409
+        raise HTTPException(status, detail={"code": exc.code}) from None
+    return {"data": _job_detail(canceled, "job_terminal"), "changed": changed}
 
 
 @router.post("/v1/admin/jobs/cleanup", dependencies=[Depends(require_admin_auth)])
@@ -433,27 +466,25 @@ async def requeue_stale_jobs_endpoint(payload: dict[str, Any] = Body(default_fac
 @router.get("/v1/admin/jobs/{job_id}/stream", dependencies=[Depends(require_admin_auth)])
 async def stream_job_endpoint(job_id: str) -> StreamingResponse:
     """Return a bounded SSE snapshot for Studio result tracking."""
-    job = get_job(job_id)
-    if job is None:
+    if await asyncio.to_thread(get_job, job_id) is None:
         raise HTTPException(status_code=404, detail="Job 不存在")
 
     async def events():
         previous_payload = ""
         succeeded_without_asset_ticks = 0
         for _ in range(120):
-            current = get_job(job_id)
-            if current is None:
+            detail = await asyncio.to_thread(_job_detail_snapshot, job_id)
+            if detail is None:
                 payload = json.dumps({"data": None}, ensure_ascii=False, separators=(",", ":"))
                 yield f"event: job\ndata: {payload}\n\n"
                 return
-            detail = _job_detail(current)
             payload = json.dumps({"data": detail}, ensure_ascii=False, separators=(",", ":"))
             if payload != previous_payload:
                 yield f"event: job\ndata: {payload}\n\n"
                 previous_payload = payload
-            if str(current.get("status") or "") in {"succeeded", "failed", "canceled"}:
+            if detail["status"] in {"succeeded", "failed", "canceled"}:
                 has_asset = bool(detail.get("assets")) or bool((detail.get("generation") or {}).get("result_url"))
-                if str(current.get("status") or "") == "succeeded" and not has_asset and succeeded_without_asset_ticks < 10:
+                if detail["status"] == "succeeded" and not has_asset and succeeded_without_asset_ticks < 10:
                     succeeded_without_asset_ticks += 1
                     await asyncio.sleep(2)
                     continue

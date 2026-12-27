@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from contextlib import closing
+from ipaddress import ip_address
+from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any
 
@@ -26,8 +28,9 @@ class DiagnosticsSummaryService:
         self.dashboard = dashboard or DashboardSummaryService()
 
     def summary(self) -> dict[str, Any]:
-        dashboard = self.dashboard.summary()
-        return self._summary(dashboard)
+        summary = self._summary(self.dashboard.summary())
+        summary["media"]["generated_url"] = self._generated_url_summary()
+        return summary
 
     def assistant_summary(self) -> dict[str, Any]:
         """保持诊断合同，同时避免为助手递归扫描媒体目录。"""
@@ -84,6 +87,29 @@ class DiagnosticsSummaryService:
             "generated": self._path_summary(C.OUTPUT_DIR),
             "uploads": self._path_summary(C.UPLOAD_DIR),
         }
+
+    @staticmethod
+    def _generated_url_summary() -> dict[str, Any]:
+        # 仅回显可公开的地址前缀，不使用请求 Host，也不探测目标地址。
+        base = C.PUBLIC_BASE_URL
+        try:
+            url = urlsplit(base)
+            host = url.hostname
+            if (url.scheme not in {"http", "https"} or not host or url.username is not None
+                    or url.password is not None or "?" in base or "#" in base
+                    or any(char.isspace() or ord(char) < 32 for char in base)):
+                return {"prefix": None, "scope": "invalid"}
+            url.port  # 触发非法端口校验。
+        except ValueError:
+            return {"prefix": None, "scope": "invalid"}
+        host = host.rstrip(".")
+        local = host == "localhost" or host.endswith(".localhost")
+        try:
+            address = ip_address(host)
+            local = address.is_loopback or address.is_unspecified
+        except ValueError:
+            pass
+        return {"prefix": f"{base}/generated/", "scope": "local" if local else "configured"}
 
     def _path_summary(self, value: Any) -> dict[str, bool]:
         path = Path(value)

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -82,6 +83,19 @@ class DiagnosticsSummaryApiTest(unittest.TestCase):
             headers={"Authorization": "Bearer am-diagnostics-legacy-secret"},
         )
         self.assertEqual(legacy.status_code, 403)
+
+    def test_generated_url_shows_effective_address_and_local_scope(self) -> None:
+        self.login_admin()
+        path = "/v1/admin/diagnostics/summary"
+        for base, prefix, scope in (
+            ("https://media.example.test", "https://media.example.test/generated/", "configured"),
+            ("http://[::1]:9892", "http://[::1]:9892/generated/", "local"),
+            ("http://user:secret@example.test", None, "invalid"),
+        ):
+            with self.subTest(scope=scope), patch.object(C, "PUBLIC_BASE_URL", base):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["data"]["media"]["generated_url"], {"prefix": prefix, "scope": scope})
 
     def test_summary_returns_safe_sections(self) -> None:
         failed = create_job(

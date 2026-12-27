@@ -406,7 +406,7 @@ export async function render() {
     }
     if (!scope.isActive()) return;
     try {
-      referenceAssets = await loadImageReferenceAssets();
+      referenceAssets = await loadImageReferenceAssets(scope.isActive);
     } catch (_) {
       referenceAssets = [];
     }

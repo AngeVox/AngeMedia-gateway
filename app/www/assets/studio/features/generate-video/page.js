@@ -656,7 +656,7 @@ export async function render() {
   try {
     const [catalog, referenceAssets] = await Promise.all([
       loadCatalog(),
-      loadImageReferenceAssets().catch(() => []),
+      loadImageReferenceAssets(scope.isActive).catch(() => []),
     ]);
     if (!scope.isActive()) return;
     mount(content, buildPage(catalog, referenceAssets, scope.isActive));

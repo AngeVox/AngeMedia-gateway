@@ -411,14 +411,42 @@ class JobsApiDetailTest(_JobsApiTestBase):
 
 # ── 21-22. 暂不做端点验证 ────────────────────────────
 
-class JobsApiNotImplementedTest(_JobsApiTestBase):
-    """暂不做端点返回 404/405。"""
+class JobsApiControlTest(_JobsApiTestBase):
 
-    def test_cancel_endpoint_not_exists(self) -> None:
-        """POST /v1/jobs/{job_id}/cancel 不存在，返回 404 或 405。"""
+    def test_cancel_queued_job_and_replay(self) -> None:
         self.login_admin()
-        resp = self.client.post("/v1/admin/jobs/fake-id/cancel")
-        self.assertIn(resp.status_code, (404, 405))
+        for kind in ("image", "video"):
+            with self.subTest(kind=kind):
+                stage = "image_generate" if kind == "image" else "video_submit"
+                job = self.create_test_job(kind=kind, status="queued", stage=stage)
+                path = f"/v1/admin/jobs/{job['id']}"
+                control = self.client.get(path).json()["data"]["controls"]["cancel"]
+                self.assertTrue(control["enabled"], control)
+                payload = {"job_version": control["job_version"]}
+                response = self.client.post(f"{path}/cancel", json=payload)
+                self.assertEqual(response.status_code, 200, response.text)
+                body = response.json()
+                self.assertTrue(body["changed"])
+                self.assertEqual(body["data"]["status"], "canceled")
+                self.assertFalse(body["data"]["controls"]["cancel"]["enabled"])
+                self.assertFalse(self.client.post(f"{path}/cancel", json=payload).json()["changed"])
+
+    def test_cancel_checks_authentication_version_and_worker_state(self) -> None:
+        queued = self.create_test_job(status="queued")
+        running = self.create_test_job(status="running")
+        path = f"/v1/admin/jobs/{queued['id']}/cancel"
+        self.assertEqual(self.client.post(path, json={"job_version": 0}).status_code, 401)
+        self.assertEqual(self.client.post(path, headers=self.headers, json={"job_version": 0}).status_code, 403)
+        self.login_admin()
+        self.assertEqual(self.client.post(path, json={"job_version": True}).status_code, 422)
+        resp = self.client.post(path, json={"job_version": queued["version"] + 1})
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.json()["detail"]["code"], "job_version_conflict")
+        path = f"/v1/admin/jobs/{running['id']}"
+        self.assertFalse(self.client.get(path).json()["data"]["controls"]["cancel"]["enabled"])
+        resp = self.client.post(f"{path}/cancel", json={"job_version": running["version"]})
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.json()["detail"]["code"], "job_already_started")
 
     def test_delete_endpoint_not_exists(self) -> None:
         """DELETE /v1/jobs/{job_id} 不存在，返回 404 或 405。"""

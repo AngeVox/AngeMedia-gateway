@@ -35,6 +35,7 @@ const state = {
   jobs: [],
   loadingDetail: false,
   selectedJob: null,
+  detailFeedback: '',
   filters: {
     status: '',
     kind: '',
@@ -116,6 +117,7 @@ async function loadDetail(job, renderPage, isActive) {
   const request = ++detailRequest;
   const current = () => isActive() && request === detailRequest;
   state.loadingDetail = true;
+  state.detailFeedback = '';
   state.selectedJob = { job_id: jobId, status: job.status };
   renderPage();
   try {
@@ -333,7 +335,7 @@ function filterControls(reload) {
   );
 }
 
-function detailDrawer(renderPage) {
+function detailDrawer(renderPage, isActive) {
   const detail = state.selectedJob;
   return el('dialog', {
     class: 'job-detail-drawer-layer',
@@ -359,7 +361,15 @@ function detailDrawer(renderPage) {
       ),
       el('div', { class: 'job-detail-drawer-body' },
         state.loadingDetail ? loadingState(t('jobs.detailLoading')) : null,
-        detail && !state.loadingDetail ? jobDetailContent(detail) : null,
+        detail && !state.loadingDetail ? jobDetailContent(detail, 'h3', (updated, feedback) => {
+          if (!isActive() || state.selectedJob !== detail) return;
+          state.selectedJob = updated;
+          state.detailFeedback = feedback;
+          state.jobs = state.jobs.map(job => job.id === updated.job_id ? {
+            ...job, status: updated.status, completed_at: updated.completed_at, error_code: updated.error_code,
+          } : job);
+          renderPage();
+        }, state.detailFeedback) : null,
       ),
     ),
   );
@@ -466,7 +476,7 @@ function renderJobs(content, reload, scope) {
         },
       }),
     ),
-    detailDrawer(renderPage),
+    detailDrawer(renderPage, scope.isActive),
   );
   // 原生对话框负责模态焦点和背景隔离，避免另写键盘拦截器。
   const drawer = content.querySelector('.job-detail-drawer-layer');

@@ -1,4 +1,6 @@
 import { t } from '../i18n.js';
+import { api } from '../api.js';
+import { confirmModal } from './modal.js?v=web-studio-2j';
 import { displayJobErrorCategory, displayJobErrorHint, displayJobEventType, displayJobProvider, displayJobProviderStatus,
   displayJobStage, displayJobSummaryKey, displayJobSummaryValue, showJobErrorMessage } from '../lib/job-display.js';
 import { formatDate, formatDuration } from '../lib/format.js';
@@ -68,8 +70,33 @@ function assetLinks(detail) {
   ));
 }
 
+function cancellation(detail, onUpdate) {
+  const control = detail.controls?.cancel;
+  if (!control?.enabled || !onUpdate) return null;
+  const path = `/admin/jobs/${encodeURIComponent(detail.job_id)}`;
+  return button(t('jobs.cancelQueued'), { variant: 'danger', size: 'sm', onClick: () => confirmModal({
+    title: t('jobs.cancelQueued'),
+    message: t('jobs.cancelConfirm'),
+    confirmLabel: t('jobs.cancelQueued'),
+    cancelLabel: t('common.close'),
+    danger: true,
+    onConfirm: async () => {
+      let result;
+      let feedback = 'jobs.cancelSucceeded';
+      try {
+        result = await api.post(`${path}/cancel`, { job_version: control.job_version });
+      } catch (error) {
+        if (error.status !== 409 || !error.safe?.code?.startsWith('job_')) throw error;
+        result = await api.get(path);
+        feedback = 'jobs.cancelConflict';
+      }
+      onUpdate(result.data, t(feedback));
+    },
+  }) });
+}
+
 // 抽屉和独立详情共用同一份展示；执行记录保留在原生折叠区，不复制业务判断。
-export function jobDetailContent(detail, headingTag = 'h3') {
+export function jobDetailContent(detail, headingTag = 'h3', onUpdate = null, feedback = '') {
   const section = (title, body) => el('section', { class: 'job-detail-section' }, el(headingTag, {}, title), body);
   const layered = detail.operation_kind === 'image_layer_decomposition';
   const diagnostic = diagnostics(detail);
@@ -78,12 +105,15 @@ export function jobDetailContent(detail, headingTag = 'h3') {
   return el('div', { class: 'job-detail-content' },
     section(t('jobs.summary'), metaGrid([
       { label: t('jobs.status'), value: detail.status ? t(`jobs.${detail.status}`) : '-' },
-      { label: t('jobs.stage'), value: active && detail.stage ? safeText(displayJobStage(detail.stage), 80) : '' },
+      { label: t('jobs.stage'), value: active && detail.stage && !detail.controls?.cancel?.enabled
+        ? safeText(displayJobStage(detail.stage), 80) : '' },
       { label: t('jobs.provider'), value: safeText(displayJobProvider(detail.provider) || '-', 80) },
       { label: t('jobs.model'), value: safeText(detail.model || '-', 80) },
       { label: t('jobs.duration'), value: formatDuration(detail.duration_ms) },
       { label: t('jobs.providerStatus'), value: active && detail.provider_status ? safeText(displayJobProviderStatus(detail.provider_status), 80) : '' },
     ])),
+    cancellation(detail, onUpdate),
+    feedback ? el('p', { class: 'field-help', role: 'status' }, feedback) : null,
     detail.status === 'running' && detail.stage === 'video_submit' && !detail.provider_status
       ? el('p', { class: 'card-subtitle' }, t('jobs.waitingForVideoAcknowledgement')) : null,
     !layered && diagnostic ? section(t('jobs.diagnostics'), diagnostic) : null,

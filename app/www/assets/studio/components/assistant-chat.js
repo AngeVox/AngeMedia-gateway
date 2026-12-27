@@ -3,30 +3,14 @@ import { button } from './buttons.js';
 import { el } from './dom.js';
 import { confirmModal, containModalFocus, lockModalScroll } from './modal.js?v=web-studio-2j';
 import { t, getLanguage } from '../i18n.js';
-import { safeText, redactInlineSecret } from '../lib/security.js';
+import { safeText } from '../lib/security.js';
+import { assistantMessageContent } from './assistant-message-content.js';
 import { AssistantChatController } from '../lib/assistant-chat-controller.js';
 import { isTerminalRun } from '../lib/assistant-run-observer.js';
 import { runText, runSummary } from '../lib/assistant-run-copy.js';
 import { createAssistantSettings } from './assistant-settings.js?v=web-studio-2j';
 import { assistantActions } from './assistant-actions.js';
 import { assistantProgress } from './assistant-progress.js';
-
-// 仅识别同源作品路径；HTML、外链和带签名参数的地址仍是普通文本。
-function contentNode(value) {
-  const node = el('div', { class: 'assistant-chat-content' });
-  const text = redactInlineSecret(value || '').slice(0, 8000);
-  const pattern = /\/(?:generated|uploads)\/[A-Za-z0-9_./%-]+/g;
-  let start = 0;
-  for (const match of text.matchAll(pattern)) {
-    node.append(document.createTextNode(text.slice(start, match.index)));
-    const path = match[0];
-    const unsafe = text[match.index - 1]?.match(/[A-Za-z0-9:/]/) || /[?#]/.test(text[match.index + path.length] || '')
-      || /(?:^|\/)\.{1,2}(?:\/|$)|%2e|%2f|%5c/i.test(path);
-    node.append(unsafe ? document.createTextNode(path) : el('a', { href: path, target: '_blank', rel: 'noopener noreferrer' }, path));
-    start = match.index + path.length;
-  }
-  node.append(document.createTextNode(text.slice(start))); return node;
-}
 
 export function openAssistantChat() {
   const existing = document.querySelector('[data-assistant-dialog]');
@@ -51,9 +35,11 @@ export function openAssistantChat() {
   const fresh = button(t('assistantChat.newSession'), { size: 'sm', onClick: () => controller.fresh() });
   const knowledge = button(runText('knowledge'), { onClick: () => controller.knowledge(input.value) });
   const knowledgeTarget = el('div', { class: 'assistant-chat-knowledge' });
+  const conversation = el('div', { class: 'assistant-chat-conversation' }, older, messages, progress);
   const controller = new AssistantChatController(api, sessionStorage, render, getLanguage().startsWith('zh') ? 'zh' : 'en');
   const proposals = assistantActions(api, (error) => controller.fail(error), close);
-  let lastMessages = '', lastSessions = '', lastProgress = '';
+  conversation.append(proposals.node, knowledgeTarget);
+  let lastMessages = '', lastSessions = '', lastProgress = '', lastSessionId;
   let settingsView = null, closed = false;
   const settingsTarget = el('div', { class: 'assistant-chat-settings', hidden: true });
   const settingsButton = button(t('assistantChat.settings'), { onClick: showSettings });
@@ -117,16 +103,23 @@ export function openAssistantChat() {
               onConfirm: () => controller.remove(item.id) }) }))));
       }
     }
+    const sessionId = state.session?.id;
+    const sessionChanged = sessionId !== lastSessionId;
     const messageKey = JSON.stringify(state.messages);
-    if (messageKey !== lastMessages) {
+    if (sessionChanged || messageKey !== lastMessages) {
+      const bottom = conversation.scrollTop + conversation.clientHeight >= conversation.scrollHeight - 80;
+      lastSessionId = sessionId;
       lastMessages = messageKey;
-      const bottom = messages.scrollTop + messages.clientHeight >= messages.scrollHeight - 80;
       messages.textContent = '';
       if (!state.messages.length) messages.append(el('div', { class: 'assistant-chat-empty' }, el('p', {}, runText('empty')),
         button(runText('example'), { onClick: () => { input.value = runText('example'); input.focus(); } })));
-      state.messages.forEach((message) => messages.append(el('article', { class: `assistant-chat-message assistant-chat-message-${message.role === 'user' ? 'user' : 'assistant'}` },
-        el('p', { class: 'assistant-chat-role' }, t(message.role === 'user' ? 'assistantChat.user' : 'assistantChat.assistant')), contentNode(message.content))));
-      if (bottom) messages.scrollTop = messages.scrollHeight;
+      state.messages.forEach((message) => {
+        const fromUser = message.role === 'user';
+        messages.append(el('article', { class: `assistant-chat-message assistant-chat-message-${fromUser ? 'user' : 'assistant'}` },
+          el('p', { class: 'assistant-chat-role' }, t(fromUser ? 'assistantChat.user' : 'assistantChat.assistant')),
+          assistantMessageContent(message.content || (fromUser ? '' : runText('invalid_tool_protocol')), { format: !fromUser })));
+      });
+      if (sessionChanged || bottom) conversation.scrollTop = conversation.scrollHeight;
     }
     const progressKey = JSON.stringify([state.events, state.run]);
     if (progressKey !== lastProgress) {
@@ -138,7 +131,7 @@ export function openAssistantChat() {
     }
     knowledgeTarget.textContent = '';
     if (state.knowledge.length) knowledgeTarget.append(el('strong', {}, runText('knowledgeTitle')),
-      ...state.knowledge.map((item) => contentNode(item.summary || item.title)));
+      ...state.knowledge.map((item) => assistantMessageContent(item.summary || item.title)));
   }
   function close() {
     if (closed) return;
@@ -163,7 +156,7 @@ export function openAssistantChat() {
     el('p', { class: 'modal-copy' }, runText('privacy')),
     el('div', { class: 'assistant-chat-shell' },
       el('aside', { class: 'assistant-chat-sidebar' }, el('div', { class: 'assistant-chat-sidebar-head' }, el('strong', {}, t('assistantChat.history')), fresh), sessionTarget),
-      el('section', { class: 'assistant-chat-main' }, el('div', { class: 'assistant-chat-conversation' }, older, messages, progress, proposals.node, knowledgeTarget), status,
+      el('section', { class: 'assistant-chat-main' }, conversation, status,
         el('div', { class: 'assistant-chat-composer' }, input, el('div', { class: 'action-row assistant-chat-actions' }, fork, knowledge, retry, stop, send)))),
     settingsTarget);
   overlay.append(dialog);

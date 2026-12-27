@@ -8,7 +8,7 @@ import { emptyState, errorState, loadingState } from '../components/states.js';
 import { formatDate, shortId } from '../lib/format.js';
 import { navigate, createRenderScope } from '../router.js';
 
-function renderDetail(content, detail) {
+function renderDetail(content, detail, isActive, feedback = '') {
   mount(content,
     pageHeader({
       kicker: t('jobs.kicker'),
@@ -24,7 +24,9 @@ function renderDetail(content, detail) {
         }),
       ],
     }),
-    el('div', { class: 'detail-page panel job-detail-page' }, jobDetailContent(detail, 'h2')),
+    el('div', { class: 'detail-page panel job-detail-page' }, jobDetailContent(detail, 'h2', (updated, message) => {
+      if (isActive()) renderDetail(content, updated, isActive, message);
+    }, feedback)),
   );
 }
 
@@ -42,7 +44,7 @@ export async function render(params = {}) {
   try {
     const result = await api.get(`/admin/jobs/${encodeURIComponent(params.id)}`);
     if (!scope.isActive()) return;
-    renderDetail(content, result?.data || {});
+    renderDetail(content, result?.data || {}, scope.isActive);
   } catch (_) {
     if (!scope.isActive()) return;
     mount(content,

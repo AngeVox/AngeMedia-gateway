@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
 from .. import config as C
+from ..assistant_sanitizer import present_assistant_message
 from ..repositories.assistant_sessions import (
     delete_assistant_session,
     get_assistant_session,
@@ -87,7 +88,8 @@ async def assistant_session_detail(
     item = get_assistant_session(session_id)
     if not item:
         raise HTTPException(status_code=404, detail="assistant session not found")
-    return {"session": item, "messages": list_assistant_messages(session_id, limit=100, recent=True)}
+    messages = list_assistant_messages(session_id, limit=100, recent=True)
+    return {"session": item, "messages": [present_assistant_message(message) for message in messages]}
 
 
 @router.delete("/v1/admin/assistant/sessions/{session_id}")

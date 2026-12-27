@@ -287,8 +287,22 @@ dialog.assistant-settings-modal::backdrop { background: rgba(2, 8, 18, 0.72); }
   border-radius: 14px;
   background: rgba(8, 20, 40, 0.28);
 }
+.assistant-chat-message {
+  justify-self: start;
+  width: fit-content;
+  max-width: min(88%, 72ch);
+  box-sizing: border-box;
+  border-end-start-radius: 4px;
+}
 .assistant-chat-message-user {
-  border-color: rgba(48, 230, 211, 0.25);
+  justify-self: end;
+  border-color: rgba(48, 230, 211, 0.35);
+  border-end-start-radius: 14px;
+  border-end-end-radius: 4px;
+  background: rgba(48, 230, 211, 0.08);
+}
+.assistant-chat-message-user .assistant-chat-role {
+  text-align: end;
 }
 .assistant-chat-role {
   margin: 0 0 6px;
@@ -446,6 +460,9 @@ html[data-theme="light"] .assistant-settings-status,
 html[data-theme="light"] .assistant-plan-section,
 html[data-theme="light"] .assistant-plan-summary span {
   background: rgba(238, 244, 250, 0.72);
+}
+html[data-theme="light"] .assistant-chat-message-user {
+  background: rgba(16, 140, 128, 0.10);
 }
 @media (max-width: 400px) {
   .prompt-copilot-modal {

@@ -11,7 +11,7 @@ from pathlib import Path
 from uuid import UUID, uuid4, uuid5
 
 from ..assistant_runtime_contract import (
-    TERMINAL_RUN_STATUSES, RunAdmission, RunLease,
+    TERMINAL_RUN_STATUSES, UNLIMITED_CALLS, RunAdmission, RunLease,
     RunBudgetExceeded, RunBusy, RunClosed, RunNotFound, RunRequestConflict, require_owned_run, require_run_owner,
 )
 from ..assistant_sanitizer import runtime_payload, sanitize_assistant_text
@@ -72,7 +72,7 @@ class AssistantRunRepository:
             raise RunNotFound("此会话不属于账户运行服务")
 
     def admit(self, session_id: str, request_key: str, input_payload: Any, *, timeout_ms: int = 120000,
-              max_model_calls: int = 8, max_tool_calls: int = 16,
+              max_model_calls: int | None = None, max_tool_calls: int | None = None,
               access: RunAccess | None = None, accept_new: bool = True, max_pending: int | None = None,
               admission_check=None) -> RunAdmission:
         try:
@@ -80,8 +80,10 @@ class AssistantRunRepository:
         except ValueError as exc:
             raise ValueError("request_key必须是UUID") from exc
         timeout_ms = _positive(timeout_ms, 86400000, "运行时限")
-        max_model_calls = _positive(max_model_calls, 1000, "模型调用预算")
-        max_tool_calls = _positive(max_tool_calls, 10000, "工具调用预算")
+        if max_model_calls is not None:
+            _positive(max_model_calls, 1000, "模型调用预算")
+        if max_tool_calls is not None:
+            _positive(max_tool_calls, 10000, "工具调用预算")
         if max_pending is not None:
             max_pending = _positive(max_pending, 10000, "待处理运行容量")
         payload = runtime_payload(input_payload)
@@ -92,7 +94,9 @@ class AssistantRunRepository:
             row = conn.execute("SELECT id FROM assistant_runs WHERE session_id=? AND request_key=? AND runtime_managed=1", (session_id, key)).fetchone()
             if row:
                 run = _run(conn, row["id"])
-                if (run["input_json"], run["timeout_ms"], run["max_model_calls"], run["max_tool_calls"]) != (payload, timeout_ms, max_model_calls, max_tool_calls):
+                if (run["input_json"] != payload or run["timeout_ms"] != timeout_ms
+                        or (max_model_calls is not None and run["max_model_calls"] != max_model_calls)
+                        or (max_tool_calls is not None and run["max_tool_calls"] != max_tool_calls)):
                     raise RunRequestConflict("同一请求标识不能更换内容或预算")
                 return RunAdmission(run, False)
             if not accept_new:
@@ -110,7 +114,9 @@ class AssistantRunRepository:
                 "INSERT INTO assistant_runs(id,session_id,status,input_json,output_json,timeline_json,created_at,updated_at,"
                 "runtime_managed,request_key,timeout_ms,deadline_ms,max_model_calls,max_tool_calls) "
                 "VALUES(?,?,'queued',?,'{}','[]',?,?,1,?,?,?,?,?)",
-                (run_id, session_id, payload, timestamp, timestamp, key, timeout_ms, self.clock()+timeout_ms, max_model_calls, max_tool_calls),
+                (run_id, session_id, payload, timestamp, timestamp, key, timeout_ms, self.clock()+timeout_ms,
+                 max_model_calls if max_model_calls is not None else UNLIMITED_CALLS,
+                 max_tool_calls if max_tool_calls is not None else UNLIMITED_CALLS),
             )
             _event(conn, run_id, "admitted")
             return RunAdmission(_run(conn, run_id), True)
@@ -192,7 +198,7 @@ class AssistantRunRepository:
         exhausted = False
         with self.write_guard(lease) as (conn, run):
             field, maximum = ("model_calls", "max_model_calls") if kind == "model" else ("tool_calls", "max_tool_calls")
-            if run[field] >= run[maximum]:
+            if run[maximum] != UNLIMITED_CALLS and run[field] >= run[maximum]:
                 _end(conn, lease.run_id, "budget_exceeded", runtime_payload({"budget": kind}))
                 exhausted = True
             else:

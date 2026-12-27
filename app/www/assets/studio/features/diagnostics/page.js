@@ -28,7 +28,7 @@ function compactMeta(items) {
   return el('div', { class: 'diagnostics-kv-list' }, items.map((item) =>
     el('div', { class: 'diagnostics-kv' },
       el('span', {}, item.label),
-      el('strong', {}, safeText(item.value, 96)),
+      el('strong', {}, safeText(item.value, item.limit || 96)),
     ),
   ));
 }
@@ -205,8 +205,10 @@ function renderDiagnostics(content, summary, reload) {
           { label: t('diagnostics.database'), value: t(`diagnostics.${summary.database?.state || 'unknown'}`) },
           { label: t('diagnostics.generated'), value: summary.media?.generated?.exists ? t('diagnostics.ok') : t('diagnostics.missing') },
           { label: t('diagnostics.uploads'), value: summary.media?.uploads?.exists ? t('diagnostics.ok') : t('diagnostics.missing') },
-          { label: t('diagnostics.summary'), value: t('diagnostics.safeSummary') },
+          { label: t('diagnostics.generatedUrl'), value: summary.media?.generated_url?.prefix || '-', limit: 512 },
         ]),
+        ['local', 'invalid'].includes(summary.media?.generated_url?.scope)
+          ? el('p', { class: 'field-help' }, t(`diagnostics.generatedUrl.${summary.media.generated_url.scope}`)) : null,
       ),
       panel({ title: t('diagnostics.providers'), className: 'diagnostics-section' },
         el('div', { class: 'diagnostics-chip-row' },

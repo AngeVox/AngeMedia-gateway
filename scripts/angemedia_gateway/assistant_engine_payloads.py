@@ -5,7 +5,7 @@ import json
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from .assistant_sanitizer import runtime_payload, sanitize_assistant_text
+from .assistant_sanitizer import has_tool_frame, runtime_payload, sanitize_assistant_text
 from .job_sanitizer import sanitize_job_value
 from .assistant_action_contract import PROPOSAL_TOOL_ERRORS
 from .services.assistant_conversation import conversation_history
@@ -59,6 +59,10 @@ class EnginePayloadPolicy:
                  for call in message.tool_calls]
         if len(calls) > 16 or len({call["id"] for call in calls}) != len(calls) or any(not isinstance(call["id"], str) or not 1 <= len(call["id"]) <= 128 for call in calls):
             raise EngineFailure("invalid_tool_protocol")
+        if has_tool_frame(str(content or "")):
+            if not calls:
+                raise EngineFailure("invalid_tool_protocol")
+            content = ""
         content = self.text(content)
         if not content and not calls:
             raise EngineFailure("empty_content")
@@ -101,7 +105,9 @@ class EnginePayloadPolicy:
                            name=message.name, status=message.status, id=message.id)
 
     def initial_messages(self, rows, text, *, language=None):
-        history = conversation_history(rows, sanitize=self.text)
+        history = conversation_history([
+            row for row in rows if row.get("role") != "assistant" or not has_tool_frame(str(row.get("content") or ""))
+        ], sanitize=self.text)
         current = self.text(text)
         if language is not None:
             current = json.dumps({'question': current, 'language': language}, ensure_ascii=False)

@@ -11,7 +11,7 @@ services:
       ADMIN_DEFAULT_PASSWORD: ${ADMIN_DEFAULT_PASSWORD:?Set ADMIN_DEFAULT_PASSWORD before starting the container}
       ADMIN_COOKIE_SECURE: ${ADMIN_COOKIE_SECURE:-false}
       GATEWAY_API_KEY: ${GATEWAY_API_KEY:?Set GATEWAY_API_KEY before starting the container}
-      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:9892}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?Set PUBLIC_BASE_URL to the address API clients use}
       IMAGE_PROXY_STATE_DIR: /app/state
       OUTPUT_DIR: /app/generated
       UPLOAD_DIR: /app/uploads

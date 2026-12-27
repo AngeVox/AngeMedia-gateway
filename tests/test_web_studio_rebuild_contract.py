@@ -324,8 +324,8 @@ class WebStudioRebuildSourceContractTest(unittest.TestCase):
                 self.assertIn(param, self.jobs_source)
         self.assertIn("api.get(`/admin/jobs/${encodeURIComponent(jobId)}`)", self.jobs_source)
         self.assertIn("job-detail-drawer", self.jobs_source)
-        self.assertIn("jobDetailContent(detail)", self.jobs_source)
-        self.assertIn("jobDetailContent(detail, 'h2')", self.jobs_detail_source)
+        self.assertIn("jobDetailContent(detail, 'h3',", self.jobs_source)
+        self.assertIn("jobDetailContent(detail, 'h2',", self.jobs_detail_source)
         for field in ('job-detail-section', 'input_summary', 'output_summary', 'events', 'attempts', 'assets', 'generation'):
             self.assertIn(field, self.job_detail_content)
         self.assertNotIn("api.get('/jobs?limit=100&offset=0')", self.jobs_source)

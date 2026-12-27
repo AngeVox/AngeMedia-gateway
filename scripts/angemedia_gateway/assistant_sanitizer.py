@@ -22,6 +22,25 @@ def sanitize_assistant_text(value: Any, *, limit: int = 4000) -> str:
     return text.strip()[:limit]
 
 
+# 兼容服务有时把内部工具帧错误地放进普通回复正文。
+_TOOL_FRAME = re.compile(r"(?:[<|]\]?minimax\[?[>|]|</?(?:minimax:)?(?:tool_calls?|invoke)(?=[\s>]))", re.I)
+
+
+def has_tool_frame(content: str) -> bool:
+    return _TOOL_FRAME.search(content) is not None
+
+
+def sanitize_assistant_answer(value: Any, *, limit: int = 8000) -> str:
+    text = str(value or "")
+    return "" if has_tool_frame(text) else sanitize_assistant_text(text, limit=limit)
+
+
+def present_assistant_message(row: Any) -> dict[str, Any]:
+    message = dict(row)
+    sanitize = sanitize_assistant_answer if message["role"] == "assistant" else sanitize_assistant_text
+    return {**message, "content": sanitize(message["content"], limit=8000)}
+
+
 def runtime_payload(value: Any) -> str:
     """持久化只接受有界JSON，复用现有脱敏并保护租约控制凭据。"""
     try:

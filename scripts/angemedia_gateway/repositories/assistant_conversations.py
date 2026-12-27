@@ -7,7 +7,7 @@ from typing import Any
 from uuid import UUID, uuid4, uuid5
 
 from .. import config as C
-from ..assistant_sanitizer import sanitize_assistant_text
+from ..assistant_sanitizer import present_assistant_message, sanitize_assistant_text
 from ..db.connection import db_transaction
 from ..helpers import now_iso
 from ..assistant_runtime_contract import RunRequestConflict
@@ -110,9 +110,8 @@ class AssistantConversationRepository:
             ).fetchall()
             has_older = len(rows) > message_limit
             rows = rows[:message_limit]
-            return {"session": session, "messages": [
-                {**dict(row), "content": sanitize_assistant_text(row["content"], limit=8000)} for row in reversed(rows)
-            ], "message_total": total, "message_limit": message_limit, "has_older": has_older,
+            return {"session": session, "messages": [present_assistant_message(row) for row in reversed(rows)],
+                "message_total": total, "message_limit": message_limit, "has_older": has_older,
                 "before": rows[-1]['id'] if rows else None}
 
     def archive(self, session_id: str, *, username: str) -> None:

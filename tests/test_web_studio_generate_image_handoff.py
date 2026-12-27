@@ -158,7 +158,7 @@ class WebStudioGenerateImageHandoffSourceContractTest(unittest.TestCase):
         self.assertIn("generateImage.param.guidance", self.i18n_source)
 
     def test_reference_image_workflow_loads_safe_assets_before_url_fallback(self) -> None:
-        self.assertRegex(self.source, r"api\.get\(\s*['\"]\/assets\?limit=100&offset=0['\"]\s*\)")
+        self.assertIn('/assets?media_type=image&limit=${limit}&offset=${offset}', self.source)
         self.assertIn("loadImageReferenceAssets", self.source)
         self.assertIn("imageReferenceAssets", self.source)
         self.assertIn("safeAssetHref", self.source)

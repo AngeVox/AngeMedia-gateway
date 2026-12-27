@@ -5,6 +5,9 @@ from dataclasses import dataclass, field
 from collections.abc import Mapping
 from typing import Any
 
+# 用 SQLite 正整数上限表示无次数限制，兼容已有数据库约束和旧运行的显式预算。
+UNLIMITED_CALLS = (1 << 63) - 1
+
 ACTIVE_RUN_STATUSES = ("queued", "running", "paused")
 TERMINAL_RUN_STATUSES = ("succeeded", "failed", "refused", "canceled", "timed_out", "budget_exceeded")
 

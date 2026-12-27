@@ -60,13 +60,22 @@ Published release images support both `linux/amd64` and `linux/arm64`; Docker au
 export ADMIN_USERNAME=admin
 export ADMIN_DEFAULT_PASSWORD='replace-with-a-long-random-password'
 export GATEWAY_API_KEY='replace-with-a-long-random-api-key'
+export PUBLIC_BASE_URL='https://media.example.com'
 docker compose up -d --build
 ```
 
-Open Web Studio:
+Set `PUBLIC_BASE_URL` to the address API clients use. For a reverse proxy, use its HTTPS address. For LAN access, use the host IP and published port, such as `http://192.168.1.10:9892`. Use `http://localhost:9892` for same-device access only. Compose requires this setting for new starts and upgrades. If you previously saved a public URL in Studio → System, update it to the same address and restart the Compose services. Studio → Diagnostics shows the generated file URL prefix.
 
-```text
-http://localhost:9892/studio
+Open Studio at `$PUBLIC_BASE_URL/studio`. From a different machine, set `GATEWAY_API_KEY`, then run the following with `curl` and `jq` after enabling a text-to-image provider and local output storage.
+
+```bash
+BASE=https://media.example.com
+url=$(curl -fsS "$BASE/v1/images/generations" \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"A cat on a windowsill","response_format":"url"}' | jq -er '.data[0].url')
+case "$url" in "$BASE"/generated/*) ;; *) printf 'Unexpected media URL: %s\n' "$url" >&2; exit 1 ;; esac
+curl -fsS -H "Authorization: Bearer $GATEWAY_API_KEY" "$url" -o result.png
 ```
 
 Runtime data is stored in volumes mounted at `/app/state`, `/app/generated`, and `/app/uploads`.

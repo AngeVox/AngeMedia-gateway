@@ -101,6 +101,30 @@ class ApplicationEngineTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["model_calls"], 2)
         self.assertEqual(len(self.fixture.requests), 2)
 
+    async def test_default_run_can_finish_after_more_than_the_old_call_limits(self):
+        original = self.fixture.reply
+
+        def reply(scenario, messages):
+            if sum(message["role"] == "tool" for message in messages) >= 17:
+                return {"role": "assistant", "content": "查完了。"}, "stop"
+            return original(scenario, messages)
+
+        self.fixture.reply = reply
+        result = await self.run_engine("loop")
+        self.assertEqual(result["status"], "succeeded", result)
+        self.assertEqual((result["model_calls"], result["tool_calls"]), (18, 17))
+        self.assertEqual(journal_counts(self.journal), {"lookup_job": 17})
+
+    async def test_provider_markup_cannot_become_answer_or_tool_call(self):
+        self.fixture.reply = lambda *_: (
+            {"role": "assistant", "content": "]<]minimax[>[</query>]\n]<]minimax[>[</tool_call>"}, "stop"
+        )
+        result = await self.run_engine()
+        self.assertEqual(result["status"], "failed", result)
+        self.assertIn("invalid_tool_protocol", result["output_json"])
+        self.assertNotIn("minimax", repr(self.repo.events(result["id"])))
+        self.assertEqual(journal_counts(self.journal), {})
+
     async def test_model_and_tool_timeouts_are_bounded(self):
         for scenario, options in (("timeout", {"model_timeout": 0.05}), ("slow", {"tool_timeout": 0.03})):
             run_id = self.admit()
