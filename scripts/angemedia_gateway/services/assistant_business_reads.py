@@ -36,8 +36,7 @@ def read_diagnostics(_args):
 
 
 def read_queue(_args):
-    full = DiagnosticsSummaryService().assistant_summary()
-    return {"queue": full["queue"], "dispatches": full["dispatches"]}, "已读取队列与投递状态"
+    return DiagnosticsSummaryService().assistant_queue_summary(), "已读取队列与投递状态"
 
 
 def bounded_result(name, args, payload):

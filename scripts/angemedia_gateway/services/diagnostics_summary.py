@@ -36,11 +36,17 @@ class DiagnosticsSummaryService:
         """保持诊断合同，同时避免为助手递归扫描媒体目录。"""
         return self._summary(self.dashboard.operational_summary())
 
+    def assistant_queue_summary(self) -> dict[str, Any]:
+        return {
+            "queue": self._queue_summary(self.dashboard.queue_summary()),
+            "dispatches": self._dispatch_summary(),
+        }
+
     def _summary(self, dashboard: dict[str, Any]) -> dict[str, Any]:
         return {
             "health": {"status": "ok"},
             "runtime": self._runtime_summary(),
-            "queue": self._queue_summary(dashboard),
+            "queue": self._queue_summary(dashboard.get("queue") or {}),
             "database": self._database_summary(),
             "media": self._media_summary(),
             "providers": self._provider_summary(),
@@ -55,7 +61,7 @@ class DiagnosticsSummaryService:
             "version": __version__,
         }
 
-    def _queue_summary(self, dashboard: dict[str, Any]) -> dict[str, Any]:
+    def _queue_summary(self, queue_counts: dict[str, Any]) -> dict[str, Any]:
         try:
             settings = QueueSettings.from_env()
             broker = queue_diagnostics(create_queue_backend(settings), settings)
@@ -66,7 +72,6 @@ class DiagnosticsSummaryService:
                 "healthy": False,
                 "error_code": "queue_diagnostics_unavailable",
             }
-        queue_counts = dashboard.get("queue", {}) if isinstance(dashboard, dict) else {}
         return {
             **broker,
             "active_total": int(queue_counts.get("active_total") or 0),
