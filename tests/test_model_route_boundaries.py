@@ -18,7 +18,7 @@ import angemedia_gateway.config as C
 from angemedia_gateway.db.connection import db_connect
 from angemedia_gateway.model_routes import InvalidModelSelector, catalog_image_aliases, resolve_image_target
 from angemedia_gateway.providers.catalog.loader import load_provider_catalog
-from angemedia_gateway.routing import MODEL_ALIASES, resolve_chain
+from angemedia_gateway.routing import image_aliases, resolve_chain
 from angemedia_gateway.server import app
 from angemedia_gateway.state import ensure_default_admin_user, init_db
 
@@ -35,13 +35,22 @@ class ModelRouteBoundaryTest(unittest.TestCase):
                             chain = resolve_chain(value)
                             self.assertEqual([(item.provider, item.model) for item in chain], [(model.provider, model.provider_model)])
 
+    def test_scoped_upstream_selection_ignores_configured_default_alias(self) -> None:
+        with patch.object(C, "OPENAI_IMAGE_MODEL", "fixture-default"), patch(
+            "angemedia_gateway.routing.builtin_provider_enabled", return_value=True
+        ):
+            exact = resolve_chain("openai_image::gpt-image-2.5-sunburst")[0]
+            legacy = resolve_chain("openai-image")[0]
+            self.assertEqual((exact.provider, exact.model), ("openai_image", "gpt-image-2.5-sunburst"))
+            self.assertEqual(legacy.model, "fixture-default")
+
     def test_unknown_unscoped_cross_provider_and_video_models_are_rejected(self) -> None:
         for value in ("agnes-2-55", "UnknownOrg/NewModel", "modelscope::agnes-2-5", "agnes-video-2-5", "agnes_video::agnes-video-2.5", "unknown::x", "modelscope::", "modelscope::x::y", "   ", "modelscope::x\nsecret"):
             with self.subTest(selector=value), self.assertRaises(InvalidModelSelector):
-                resolve_image_target(value, MODEL_ALIASES)
+                resolve_image_target(value, image_aliases())
 
     def test_explicit_unknown_native_id_keeps_provider_and_model_exact(self) -> None:
-        target = resolve_image_target("siliconflow::ExampleOrg/NewModel", MODEL_ALIASES)
+        target = resolve_image_target("siliconflow::ExampleOrg/NewModel", image_aliases())
         self.assertEqual((target.provider, target.model), ("siliconflow", "ExampleOrg/NewModel"))
         with patch("angemedia_gateway.routing.builtin_provider_enabled", return_value=False):
             self.assertEqual(resolve_chain("siliconflow::ExampleOrg/NewModel"), [])
@@ -50,7 +59,7 @@ class ModelRouteBoundaryTest(unittest.TestCase):
         catalog = load_provider_catalog()
         images = [model for model in catalog.models if model.id in {"kolors", "qwen"}]
         collision = replace(catalog, models=tuple(replace(model, provider_model="Shared/NewModel") for model in images))
-        with patch("angemedia_gateway.model_routes._catalog", return_value=collision):
+        with patch("angemedia_gateway.model_routes.get_catalog", return_value=collision):
             aliases = catalog_image_aliases()
             with self.assertRaises(InvalidModelSelector):
                 resolve_image_target("Shared/NewModel", aliases)
@@ -87,6 +96,34 @@ class ModelRouteApiTest(unittest.TestCase):
         with closing(db_connect()) as conn:
             for table in ("jobs", "job_dispatches", "job_attempts"):
                 self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
+
+    def test_video_preview_respects_catalog_selectors_without_fallback(self) -> None:
+        def route(selector, media="video", **options):
+            return self.client.post("/v1/media/route", json={
+                "prompt": "A kestrel in flight", "media_type": media, "requested_model": selector, **options,
+            })
+
+        for entry in load_provider_catalog().models:
+            if entry.media_type != "video" or not entry.selectable:
+                continue
+            for selector in {entry.id, entry.provider_model, *entry.aliases, f"{entry.provider}::{entry.id}"}:
+                with self.subTest(selector=selector):
+                    response = route(selector, "auto")
+                    self.assertEqual(response.status_code, 200, response.text)
+                    data = response.json()
+                    self.assertEqual((data["provider"], data["model"]), (entry.provider, entry.provider_model))
+        wan = route("wan-fast", images=["first"], size="480P").json()
+        self.assertEqual((wan["size"], wan["mode"], wan["seconds"]), ("480p", "keyframe", "5"))
+        self.assertNotIn("num_frames", wan)
+        self.assertTrue(route("wan-fast", images=["1", "2", "3"]).json()["warnings"])
+        self.assertEqual(route("agnes-video-2.5-flash", size="2K").json()["size"], "720P")
+        for selector in ("not-in-catalog", "agnes_video::wan-fast", "qwen", "  "):
+            response = route(selector)
+            self.assertEqual(response.status_code, 400, response.text)
+            self.assertEqual(response.json()["detail"]["code"], "invalid_model_selector")
+        self.assertEqual(route(None).json()["model"], "agnes-video-v2.0")
+        with closing(db_connect()) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 0)
 
     def test_catalog_internal_id_is_admitted_to_correct_provider(self) -> None:
         self.client.post("/v1/admin/provider-configs/agnes_image", json={"enabled": True})

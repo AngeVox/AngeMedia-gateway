@@ -98,7 +98,12 @@ def _sanitize_string(value: str) -> str:
         return REDACTED_DATA_URL
     if lowered.startswith("file://") or _WINDOWS_PATH_RE.match(text.strip()):
         return REDACTED_LOCAL_PATH
-    if text.startswith("/") and not text.startswith(("/uploads/", "/generated/")):
+    # A recognized creative command followed by ordinary text is not a local path.
+    # Preserve only the command (arbitrary slash-prefixes are still redacted).
+    command = re.match(r"^/imagine\s+", text, re.I)
+    if command and re.search(r"(?:^|\s)/(?!/)[^\s/]+/", text[command.end():]):
+        return REDACTED_LOCAL_PATH
+    if text.startswith("/") and not text.startswith(("/uploads/", "/generated/")) and not command:
         return REDACTED_LOCAL_PATH
     parsed = urlsplit(text)
     if parsed.scheme.lower() in {"http", "https"} and parsed.netloc and parsed.query:

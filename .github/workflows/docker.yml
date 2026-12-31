@@ -11,7 +11,18 @@ on:
       - "requirements.lock"
       - "scripts/**"
       - "app/**"
+      - "docs/**"
+      - "README*.md"
+      - "LICENSE"
+      - "tools/release/**"
   workflow_call:
+    outputs:
+      image:
+        description: Verified DockerHub repository
+        value: ${{ jobs.docker.outputs.image }}
+      digest:
+        description: Verified multi-architecture index digest
+        value: ${{ jobs.docker.outputs.digest }}
     secrets:
       DOCKERHUB_USERNAME:
         required: true
@@ -36,6 +47,9 @@ jobs:
       contents: read
       packages: read
 
+    outputs:
+      image: ${{ steps.verified.outputs.image }}
+      digest: ${{ steps.verified.outputs.digest }}
     steps:
       - uses: actions/checkout@v5
 
@@ -70,26 +84,66 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      - name: Resolve the checked-out commit
+        id: source
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse 'HEAD^{commit}')
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
       - name: Docker metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE_NAME }}
           flavor: latest=false
+          labels: |
+            org.opencontainers.image.revision=${{ steps.source.outputs.sha }}
           tags: |
             type=ref,event=pr
             type=ref,event=tag,enable=${{ github.event_name == 'push' }}
             type=raw,value=edge,enable=${{ github.event_name == 'workflow_dispatch' }}
-            type=raw,value=latest,enable=${{ github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
+
+      - name: Check for a previously published version
+        id: existing
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          digest=$(bash tools/release/image-index.sh lookup "$IMAGE_NAME" "$GITHUB_REF_NAME")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Build multi-architecture image and optionally push
+        id: build
+        if: github.event_name != 'push' || steps.existing.outputs.digest == ''
         uses: docker/build-push-action@v6
         with:
           context: .
           file: Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: ${{ env.PUBLISH_IMAGE == 'true' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          push: ${{ github.event_name != 'push' && env.PUBLISH_IMAGE == 'true' }}
+          outputs: ${{ github.event_name == 'push' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE_NAME) || '' }}
+          tags: ${{ github.event_name != 'push' && steps.meta.outputs.tags || '' }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verify both release platforms and publish the version tag
+        id: verified
+        if: github.event_name == 'push'
+        env:
+          INDEX_DIGEST: ${{ steps.existing.outputs.digest || steps.build.outputs.digest }}
+          SOURCE_COMMIT: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          bash tools/release/image-index.sh verify "$IMAGE_NAME" "$INDEX_DIGEST" "$SOURCE_COMMIT" "$GITHUB_REF_NAME"
+          existing=$(bash tools/release/image-index.sh lookup "$IMAGE_NAME" "$GITHUB_REF_NAME")
+          if [[ -z "$existing" ]]; then
+            docker buildx imagetools create --tag "$IMAGE_NAME:$GITHUB_REF_NAME" "$IMAGE_NAME@$INDEX_DIGEST"
+          elif [[ "$existing" != "$INDEX_DIGEST" ]]; then
+            echo "Version tag already points to another image" >&2; exit 1
+          fi
+          published=$(bash tools/release/image-index.sh lookup "$IMAGE_NAME" "$GITHUB_REF_NAME")
+          [[ "$published" == "$INDEX_DIGEST" ]]
+          echo "image=$IMAGE_NAME" >> "$GITHUB_OUTPUT"
+          echo "digest=$INDEX_DIGEST" >> "$GITHUB_OUTPUT"

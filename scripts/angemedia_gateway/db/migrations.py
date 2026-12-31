@@ -5,12 +5,17 @@ import sqlite3
 from collections.abc import Callable
 
 from ..helpers import now_iso
+from .catalog_snapshots import migrate_catalog_snapshots
+from .image_execution_payloads import migrate_image_execution_payloads
 from .assistant_runtime import migrate_assistant_runtime
 from .assistant_access import migrate_assistant_access
 from .job_submission import migrate_job_submission
+from .public_image_submission import migrate_public_image_submissions
 from .assistant_actions import migrate_assistant_actions
 from .assistant_action_execution import migrate_assistant_action_execution
 from .video_job_origins import migrate_video_job_origins
+from .job_catalog import migrate_job_catalog_pins
+from .cleanup_previews import migrate_cleanup_previews, migrate_cleanup_scope_indexes
 from .legacy_job_reviews import LEGACY_JOB_REVIEWS_VERSION, migrate_legacy_job_reviews
 
 QUEUE_FOUNDATION_VERSION = "queue_foundation_v1"
@@ -30,8 +35,14 @@ MIGRATION_TABLE_REQUIREMENTS = {'job_submission_identity_v1': ('jobs',),
 MIGRATION_TABLE_REQUIREMENTS['image_task_receipts_v1'] = ('jobs', 'assistant_action_binding_key')
 MIGRATION_TABLE_REQUIREMENTS['image_layer_receipts_v1'] = ('jobs', 'assets')
 MIGRATION_TABLE_REQUIREMENTS['pollinations_video_receipts_v1'] = ('jobs', 'assistant_action_binding_key')
+MIGRATION_TABLE_REQUIREMENTS["image_execution_payloads_v1"] = ("jobs",)
 MIGRATION_TABLE_REQUIREMENTS[LEGACY_JOB_REVIEWS_VERSION] = ('jobs', 'admin_users')
 MIGRATION_TABLE_REQUIREMENTS["provider_connection_evidence_key_v2"] = ("provider_connection_evidence",)
+MIGRATION_TABLE_REQUIREMENTS["job_catalog_pins_v1"] = ("jobs", "job_dispatches")
+MIGRATION_TABLE_REQUIREMENTS["cleanup_previews_v1"] = ("admin_sessions",)
+MIGRATION_TABLE_REQUIREMENTS["cleanup_scope_indexes_v1"] = ("assets", "generations", "jobs", "assistant_sessions", "job_catalog_holds")
+MIGRATION_TABLE_REQUIREMENTS["public_image_submissions_v1"] = ("jobs",)
+MIGRATION_TABLE_REQUIREMENTS["assistant_answer_lookup_v1"] = ("assistant_run_events",)
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -43,23 +54,32 @@ def _add_column(conn: sqlite3.Connection, table: str, name: str, ddl: str) -> No
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
 
 
+_QUEUE_JOB_COLUMNS = {
+    "stage": "TEXT NOT NULL DEFAULT 'admitted'",
+    "payload_schema_version": "INTEGER NOT NULL DEFAULT 1 CHECK(payload_schema_version > 0)",
+    "priority": "INTEGER NOT NULL DEFAULT 0",
+    "scheduled_at": "TEXT",
+    "next_retry_at": "TEXT",
+    "attempt_count": "INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0)",
+    "max_attempts": "INTEGER NOT NULL DEFAULT 3 CHECK(max_attempts > 0)",
+    "claim_token": "TEXT",
+    "claim_expires_at": "TEXT",
+    "worker_kind": "TEXT",
+    "provider_status": "TEXT",
+    "cancel_requested_at": "TEXT",
+    "version": "INTEGER NOT NULL DEFAULT 0 CHECK(version >= 0)",
+}
+
+
+def _queue_foundation_incomplete(conn: sqlite3.Connection) -> bool:
+    """Repair real pre-column/table layouts, not a healthy already-migrated DB."""
+    return (not _QUEUE_JOB_COLUMNS.keys() <= _columns(conn, "jobs")
+            or any(not _columns(conn, table) for table in
+                   ("job_events", "job_attempts", "job_dispatches")))
+
+
 def _queue_foundation_v1(conn: sqlite3.Connection) -> None:
-    additions = {
-        "stage": "TEXT NOT NULL DEFAULT 'admitted'",
-        "payload_schema_version": "INTEGER NOT NULL DEFAULT 1 CHECK(payload_schema_version > 0)",
-        "priority": "INTEGER NOT NULL DEFAULT 0",
-        "scheduled_at": "TEXT",
-        "next_retry_at": "TEXT",
-        "attempt_count": "INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0)",
-        "max_attempts": "INTEGER NOT NULL DEFAULT 3 CHECK(max_attempts > 0)",
-        "claim_token": "TEXT",
-        "claim_expires_at": "TEXT",
-        "worker_kind": "TEXT",
-        "provider_status": "TEXT",
-        "cancel_requested_at": "TEXT",
-        "version": "INTEGER NOT NULL DEFAULT 0 CHECK(version >= 0)",
-    }
-    for name, ddl in additions.items():
+    for name, ddl in _QUEUE_JOB_COLUMNS.items():
         _add_column(conn, "jobs", name, ddl)
 
     conn.execute(
@@ -260,9 +280,19 @@ def _pollinations_video_receipts_v1(conn: sqlite3.Connection) -> None:
     )""")
 
 
+def _assistant_answer_lookup_v1(conn: sqlite3.Connection) -> None:
+    # Existing publication events already bind the message to its exact run;
+    # index that relation instead of copying source lists into each message.
+    conn.execute("""CREATE INDEX idx_assistant_published_message
+                    ON assistant_run_events(json_extract(payload_json,'$.message_id'))
+                    WHERE event_type='message_published'""")
+
+
 MIGRATIONS: tuple[Migration, ...] = (
+    ("catalog_snapshot_store_v1", migrate_catalog_snapshots),
     (QUEUE_FOUNDATION_VERSION, _queue_foundation_v1),
     (IMAGE_JOB_GENERATION_VERSION, _image_job_generation_v1),
+    ("image_execution_payloads_v1", migrate_image_execution_payloads),
     ("provider_local_budget_v1", _provider_local_budget_v1),
     ("provider_connection_evidence_v1", _provider_connection_evidence_v1),
     ("assistant_runtime_v1", migrate_assistant_runtime),
@@ -276,6 +306,11 @@ MIGRATIONS: tuple[Migration, ...] = (
     ("pollinations_video_receipts_v1", _pollinations_video_receipts_v1),
     (LEGACY_JOB_REVIEWS_VERSION, migrate_legacy_job_reviews),
     ("provider_connection_evidence_key_v2", _provider_connection_evidence_key_v2),
+    ("assistant_answer_lookup_v1", _assistant_answer_lookup_v1),
+    ("job_catalog_pins_v1", migrate_job_catalog_pins),
+    ("cleanup_previews_v1", migrate_cleanup_previews),
+    ("cleanup_scope_indexes_v1", migrate_cleanup_scope_indexes),
+    ("public_image_submissions_v1", migrate_public_image_submissions),
 )
 
 
@@ -289,7 +324,10 @@ def run_migrations(conn: sqlite3.Connection) -> None:
         str(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()
     }
     for version, migration in MIGRATIONS:
-        if version in applied:
+        if version in applied and not (
+            version == QUEUE_FOUNDATION_VERSION and _columns(conn, "jobs")
+            and _queue_foundation_incomplete(conn)
+        ):
             continue
         # 独立迁移入口可能只包含部分表；前置表未建好时不执行，也不记为已应用。
         if any(not _columns(conn, table) for table in MIGRATION_TABLE_REQUIREMENTS.get(version, ())):
@@ -298,10 +336,11 @@ def run_migrations(conn: sqlite3.Connection) -> None:
         conn.execute(f"SAVEPOINT {savepoint}")
         try:
             migration(conn)
-            conn.execute(
-                "INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)",
-                (version, now_iso()),
-            )
+            if version not in applied:
+                conn.execute(
+                    "INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)",
+                    (version, now_iso()),
+                )
             conn.execute(f"RELEASE SAVEPOINT {savepoint}")
         except Exception:
             conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")

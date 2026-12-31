@@ -87,7 +87,8 @@ class ReferenceRelayRuntimeTest(unittest.TestCase):
             patch.object(provider, "_request_json", new=request_json),
         ):
             result = asyncio.run(provider.submit_task(req))
-        self.assertEqual(result["task_id"], "video-1")
+        self.assertEqual(result["video_id"], "video-1")
+        self.assertNotIn("task_id", result)
         relay.assert_awaited_once_with("agnes_video", "/uploads/frame.png", model="agnes-video-2.5")
         payload = request_json.await_args.kwargs["json"]
         self.assertEqual(payload["images"], ["https://cdn.example.test/frame.png"])

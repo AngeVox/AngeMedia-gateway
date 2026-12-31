@@ -35,6 +35,10 @@ class QueueComposeContractTest(unittest.TestCase):
             self.assertIn("angemedia-uploads:/app/uploads", volumes)
         self.assertEqual(services["worker"]["depends_on"]["redis"]["condition"], "service_healthy")
         self.assertEqual(services["dispatcher"]["depends_on"]["redis"]["condition"], "service_healthy")
+        probe = services["worker"]["healthcheck"]["test"]
+        self.assertIn("inspect", probe[1])
+        self.assertIn('celery@$$(hostname)', probe[1])
+        self.assertIn(" ping", probe[1])
         self.assertIn("healthcheck", services["dispatcher"])
 
     def test_queue_environment_is_explicit(self) -> None:
@@ -44,6 +48,14 @@ class QueueComposeContractTest(unittest.TestCase):
             self.assertIn(":-true", environment["QUEUE_ENABLED"])
             self.assertIn(":-celery", environment["QUEUE_BACKEND"])
             self.assertIn("redis://redis:6379/0", environment["CELERY_BROKER_URL"])
+
+    def test_public_base_url_keeps_local_default_for_existing_compose_installs(self) -> None:
+        expected = "${PUBLIC_BASE_URL:-http://localhost:9892}"
+        for name in ("api", "worker", "dispatcher"):
+            with self.subTest(service=name):
+                self.assertEqual(self.compose["services"][name]["environment"]["PUBLIC_BASE_URL"], expected)
+        template = yaml.safe_load((ROOT / "templates" / "docker-compose.yml").read_text(encoding="utf-8"))
+        self.assertEqual(template["services"]["angemedia-gateway"]["environment"]["PUBLIC_BASE_URL"], expected)
 
     def test_requirements_and_env_example_expose_formal_queue_dependencies(self) -> None:
         requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8").lower()

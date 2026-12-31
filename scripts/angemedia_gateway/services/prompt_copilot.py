@@ -8,46 +8,20 @@ import time
 from typing import Any
 
 from ..outbound_http import outbound_client
-from ..assistant import assistant_enabled, parse_llm_json_content
+from ..assistant import assistant_enabled, assistant_model_options, parse_llm_json_content
 from ..repositories.settings import get_config
-from ..routing import build_route_response, infer_media_type, resolve_chain
-from ..schemas import EnhanceRequest, RouteRequest
+from ..model_routes import resolve_recommendation, resolve_catalog_selection
+from ..routing import infer_media_type
+from ..schemas import EnhanceRequest, AssistantRequest
 from ..security import redact_secret_text
 from .assistant_config_service import resolve_assistant_runtime
 from .assistant_skills import AssistantSkill, safe_tool_event, select_prompt_skill, skill_event
-from .prompt_enhancer import enhance_prompt
+from .prompt_enhancer import enhance_prompt, english_directions
+from .prompt_constraints import CreativeConstraints, MAX_MODEL_INPUT, MAX_NEGATIVE, clean_draft
+from .image_plan_size import image_plan_size
+from .plan_selection import reference_plan_payload
 
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
-MODEL_HINTS = (
-    "agnes-video-2.5",
-    "agnes-video-v2.0",
-    "agnes-image-2.5-flash",
-    "agnes-image-2.1-flash",
-    "agnes-image-2.0-flash",
-    "agnes-image",
-    "agnes-2.5",
-    "agnes-2.1",
-    "agnes-2.0",
-    "gpt-image-2.5-sunburst",
-    "gpt-image-2.5-flare",
-    "openai-image",
-    "openai-flare",
-    "qwen-image-edit",
-    "qwen-edit",
-    "siliconflow-qwen-edit",
-    "seedream-5-pro",
-    "seedream-5-lite",
-    "seedream",
-    "pollinations-edit",
-    "flux-krea",
-    "flux",
-    "z-image-turbo",
-    "z-turbo",
-    "z-image",
-    "qwen-image",
-    "qwen",
-    "kolors",
-)
 
 
 class PromptCopilotError(Exception):
@@ -79,82 +53,48 @@ def _safe_text(value: Any, *, limit: int = 1200) -> str:
     return " ".join(text.split())[:limit]
 
 
-def _safe_size(value: Any) -> str | None:
-    text = str(value or "").strip().lower()
-    return text if re.fullmatch(r"[1-9]\d{2,3}x[1-9]\d{2,3}", text) else None
-
-
-def _model_hint(raw: dict[str, Any], fallback: dict[str, Any], media_type: str) -> str | None:
-    explicit = _safe_text(
-        raw.get("model_hint")
-        or raw.get("recommended_model")
-        or raw.get("model")
-        or raw.get("route_model"),
-        limit=160,
-    ).lower()
-    if explicit:
-        for hint in MODEL_HINTS:
-            if explicit == hint or explicit.endswith(f"/{hint}") or hint in explicit:
-                if media_type != "video" or hint in {"agnes-video-2.5", "agnes-video-v2.0"}:
-                    return hint
-    if media_type == "video":
-        return "agnes-video-v2.0"
-    haystack_parts = [
-        raw.get("assistant_message"),
-        raw.get("recommendation"),
-        raw.get("reason"),
-        raw.get("notes"),
-        raw.get("notes_zh"),
-        raw.get("user_display_prompt"),
-        raw.get("user_display_prompt_zh"),
-        fallback.get("notes"),
-        fallback.get("notes_zh"),
-    ]
-    haystack = _safe_text(json.dumps(haystack_parts, ensure_ascii=False), limit=4000).lower()
-    for hint in MODEL_HINTS:
-        if hint in haystack:
-            return hint
-    return None
+def _plan_context(req: EnhanceRequest, media: str) -> AssistantRequest:
+    # Only model IDs that resolve in the public catalog leave the service.
+    # Custom connection labels/URLs are not needed to draft creative text.
+    selected = resolve_catalog_selection(req.selected_model, media) if req.selected_model else None
+    return AssistantRequest(prompt=req.prompt, media_type=media, language=req.language,
+                            reference_context=req.reference_context,
+                            context={"selected_model": selected.id} if selected else {})
 
 
 def _route_summary(req: EnhanceRequest, result: dict[str, Any], raw: dict[str, Any] | None = None) -> dict[str, Any]:
     raw = raw or {}
-    input_summary = dict(result.get("input_summary") or {})
-    media_type = str(input_summary.get("media_type") or infer_media_type(req.prompt, req.media_type))
-    size = _safe_size(raw.get("size") or raw.get("recommended_size") or result.get("size"))
-    hint = _model_hint(raw, result, media_type)
-    route = build_route_response(
-        RouteRequest(
-            prompt=str(result.get("model_prompt_en") or req.prompt),
-            media_type=media_type,
-            requested_model=hint,
-            size=size,
-        )
-    )
-    target_page = "generate-video" if route.get("media_type") == "video" else "generate-image"
-    provider = None
-    if route.get("media_type") == "video":
-        provider = "agnes_video"
-    elif route.get("model"):
-        chain = resolve_chain(str(route.get("model")))
-        provider = chain[0].provider if chain else None
-    suggested_params: dict[str, Any] = {
-        "size": route.get("size"),
-        "aspect_ratio": route.get("aspect_ratio"),
-    }
-    if route.get("media_type") == "video":
-        suggested_params.update({
-            key: route.get(key)
-            for key in ("seconds", "mode", "input_mode", "width", "height", "num_frames", "frame_rate")
-            if route.get(key) is not None
-        })
+    media = (result.get("input_summary") or {}).get("media_type") or infer_media_type(req.prompt, req.media_type)
+    selector = raw.get("model_hint") or raw.get("recommended_model") or raw.get("model") or raw.get("route_model")
+    context = _plan_context(req, media)
+    options = assistant_model_options(media, context)
+    eligible = {item["id"] for item in options}
+    # An explicitly chosen model is never substituted, including when the
+    # selected custom connection or incompatible model cannot be recommended.
+    hint = context.context.get("selected_model") if req.selected_model else selector
+    model = resolve_recommendation(hint, media) if isinstance(hint, str) else None
+    if model and model.id not in eligible:
+        model = None
+    size = None
+    if model:
+        proposed = str(raw.get("size") or raw.get("recommended_size") or "").strip()
+        if media == "image":
+            size, warnings = image_plan_size(context, {"model": model.id}, proposed)
+            result.setdefault("warnings", []).extend(warnings)
+        else:
+            spec = model.param_specs.get("size")
+            sizes = (*model.size_presets, *(spec.enum_values if spec else ()))
+            size = next((str(value) for value in sizes if str(value).casefold() == proposed.casefold()), None)
     return {
-        "target_page": target_page,
-        "provider": provider,
-        "model": route.get("model"),
-        "size": route.get("size"),
-        "uses_default_chain": route.get("uses_default_chain", False),
-        "suggested_params": suggested_params,
+        "target_page": "generate-video" if media == "video" else "generate-image",
+        "provider": model.provider if model else None,
+        "model": (model.provider_model if media == "video" else model.id) if model else None,
+        "catalog_id": model.id if model else None,
+        "display_name": model.display_name if model else None,
+        "size": size,
+        "uses_default_chain": False,
+        "reference_context_checked": bool(req.reference_context and model),
+        "suggested_params": {"size": size} if size else {},
     }
 
 
@@ -171,26 +111,41 @@ def _normalize_llm_result(raw: dict[str, Any], fallback: dict[str, Any], req: En
     mode = str(raw.get("mode") or fallback.get("mode") or "expand")
     if mode not in {"expand", "polish", "translate", "no_change"}:
         mode = str(fallback.get("mode") or "expand")
-    model_prompt = _safe_text(raw.get("model_prompt_en") or raw.get("english_prompt") or raw.get("prompt"), limit=4000)
-    if not model_prompt or CJK_RE.search(model_prompt):
-        model_prompt = str(fallback.get("model_prompt_en") or "")
-    display_zh = _safe_text(raw.get("user_display_prompt_zh") or raw.get("zh_preview") or fallback.get("user_display_prompt_zh"))
-    user_display = display_zh if _display_language(req, req.prompt) == "zh" else _safe_text(
-        raw.get("user_display_prompt") or raw.get("display_prompt") or fallback.get("user_display_prompt"),
-    )
-    notes_zh = _safe_list(raw.get("notes_zh") or raw.get("notes"), limit=6) or list(fallback.get("notes_zh") or [])
-    notes = notes_zh if _display_language(req, req.prompt) == "zh" else _safe_list(raw.get("notes"), limit=6) or list(fallback.get("notes") or [])
+    constraints = CreativeConstraints.prepare(req.prompt, negative=req.negative_prompt, language=_display_language(req, req.prompt))
+    draft = raw.get("model_prompt_en") or raw.get("english_prompt") or raw.get("prompt")
+    model_prompt, can_apply, codes = constraints.resolve(draft, use_model=True)
+    if not can_apply or not english_directions(model_prompt) and not constraints.has_literals:
+        # A draft with failed literal checks is not an AI enhancement.
+        return {**fallback, "can_apply": False, "model_prompt_en": constraints.brief,
+                "user_display_prompt": constraints.brief, "user_display_prompt_zh": constraints.brief,
+                "changed": False, "notes": [], "notes_zh": [],
+                "warnings": [constraints.notice(code) for code in (codes or ["missing"])],
+                "negative_prompt": constraints.negative_value(None)}
+    display_zh = clean_draft(raw.get("user_display_prompt_zh") or raw.get("zh_preview"), limit=MAX_MODEL_INPUT) or model_prompt
+    # A preview must not look like the source when it actually applies different
+    # lettering or exclusions. Show the real working draft instead when in doubt.
+    if constraints.has_literals and constraints.missing(display_zh):
+        display_zh = model_prompt
+    user_display = display_zh if constraints.language == "zh" else (clean_draft(
+        raw.get("user_display_prompt") or raw.get("display_prompt"), limit=MAX_MODEL_INPUT) or model_prompt)
+    if constraints.has_literals and constraints.missing(user_display):
+        user_display = model_prompt
+    notes_zh = _safe_list(raw.get("notes_zh") or raw.get("notes"), limit=6)
+    notes = notes_zh if _display_language(req, req.prompt) == "zh" else _safe_list(raw.get("notes"), limit=6)
     result = {
         **fallback,
+        "can_apply": True,
         "mode": mode,
-        "changed": True,
+        "changed": model_prompt != constraints.brief,
         "user_display_prompt": user_display,
         "user_display_prompt_zh": display_zh,
         "model_prompt_en": model_prompt,
-        "negative_prompt": _safe_text(raw.get("negative_prompt"), limit=1000) or fallback.get("negative_prompt"),
+        "negative_prompt": constraints.negative_value(raw.get("negative_prompt")),
+        "negative_prompt_source": "user" if req.negative_prompt is not None else "suggestion",
         "notes": notes,
         "notes_zh": notes_zh,
-        "warnings": _safe_list(raw.get("warnings"), limit=6),
+        "warnings": [*map(constraints.notice, codes or (["review"] if model_prompt != constraints.brief else [])),
+                     *_safe_list(raw.get("warnings"), limit=6)],
     }
     route = _route_summary(req, result, raw)
     result["route"] = {key: value for key, value in route.items() if key != "suggested_params"}
@@ -199,19 +154,36 @@ def _normalize_llm_result(raw: dict[str, Any], fallback: dict[str, Any], req: En
 
 
 def _messages(req: EnhanceRequest, skill: AssistantSkill, fallback: dict[str, Any]) -> list[dict[str, str]]:
+    media = fallback.get("input_summary", {}).get("media_type") or req.media_type
+    context = _plan_context(req, media)
     payload = {
-        "prompt": req.prompt,
-        "media_type": fallback.get("input_summary", {}).get("media_type") or req.media_type,
+        "prompt": clean_draft(req.prompt, limit=MAX_MODEL_INPUT),
+        "negative_prompt": clean_draft(req.negative_prompt, limit=MAX_NEGATIVE) if req.negative_prompt is not None else None,
+        "media_type": media,
+        "style": clean_draft(req.style, limit=200) or None,
+        "strength": req.strength,
+        **reference_plan_payload(context),
+        "selected_model": context.context.get("selected_model"),
         "display_language": _display_language(req, req.prompt),
         "target_prompt_language": "en",
         "skill": skill.summary(),
-        "local_fallback_prompt_en": fallback.get("model_prompt_en"),
-        "allowed_model_hints": list(MODEL_HINTS),
+        "model_options": assistant_model_options(media, context),
     }
     system = (
         "You are AngeMedia Prompt Copilot. Return JSON only. "
-        "Never submit jobs. The model_prompt_en field must be English. "
-        "If recommending a model, set model_hint to one allowed_model_hints value. "
+        "Provide model_prompt_en with English stage directions; keep requested lettering verbatim, even in another language. "
+        "Return a readable user_display_prompt in display_language and user_display_prompt_zh for a Chinese preview. "
+        "When notes are useful, describe actual visual changes in notes or notes_zh rather than listing generic strengths. "
+        "Use the user's brief as the source, not the local draft. Keep what is fixed separate from what may change; "
+        "respect the requested style and strength. Light means minimal edits, medium or standard means selective detail, "
+        "strong means useful expansion only where the user left choices open. Auto means preserve a detailed brief. "
+        "A selected model is fixed, never substitute it. Reference metadata describes role and count only; you cannot see images. "
+        "For editing, target changed regions and preserve other content; for keyframes, keep start/end distinct from appearance references. "
+        "Keep explicit exclusion clauses verbatim in the working "
+        "prompt, with punctuation boundaries; do not treat excluded things as positives. The user-supplied negative_prompt "
+        "is separate and authoritative, not a suggestion to rewrite. Respect references and shot scale. "
+        "Suggest an ID from model_options only when its declared operations suit the brief; omit the hint when uncertain. "
+        "Never submit jobs or claim a draft has been generated, paid for or delivered. "
         "Do not include secrets, raw provider payloads, request hashes, signed URLs, data URLs, or local paths.\n\n"
         f"Skill:\n{skill.body}"
     )
@@ -280,12 +252,16 @@ async def build_prompt_copilot(req: EnhanceRequest) -> dict[str, Any]:
         skill_event(skill),
         _event(language, "local_prompt_enhancer", f"已准备 {media_type} 的本地安全回退建议", f"prepared safe fallback for {media_type}"),
     ]
-    if not assistant_enabled() or not _llm_configured():
+    if not local["can_apply"] or not assistant_enabled() or not _llm_configured():
         local["assistant_status"] = {"mode": "local_fallback", "llm_used": False}
         return _with_common_shape(local, req, skill, timeline)
     try:
         raw = await call_llm_for_prompt_copilot(req, skill, local)
         llm_result = _normalize_llm_result(raw, local, req)
+        if not llm_result["can_apply"]:
+            timeline.append(safe_tool_event("llm_prompt_copilot", llm_result["warnings"][0], status="fallback"))
+            llm_result["assistant_status"] = {"mode": "llm_fallback", "llm_used": False}
+            return _with_common_shape(llm_result, req, skill, timeline)
         elapsed = raw.get("elapsed_ms")
         summary = "LLM 已生成提示词建议" if language == "zh" else "LLM generated prompt suggestion"
         if elapsed is not None:
@@ -293,9 +269,10 @@ async def build_prompt_copilot(req: EnhanceRequest) -> dict[str, Any]:
         timeline.append(safe_tool_event("llm_prompt_copilot", summary))
         llm_result["assistant_status"] = {"mode": "llm", "llm_used": True}
         return _with_common_shape(llm_result, req, skill, timeline)
-    except Exception as exc:
-        message = redact_secret_text(str(exc))
-        summary = f"LLM 调用失败，已回退本地建议：{message}" if language == "zh" else message
+    except Exception:
+        summary = ("没有收到保留原意的可用模型提示词，已改用本地草稿。可在小助手设置里测试连接。"
+                   if language == "zh" else "No usable prompt was returned. Review this local draft or test the connection in Assistant settings.")
+        local["warnings"] = [*local["warnings"], summary]
         timeline.append(safe_tool_event("llm_prompt_copilot", summary, status="fallback"))
         local["assistant_status"] = {"mode": "llm_fallback", "llm_used": False}
         return _with_common_shape(local, req, skill, timeline)

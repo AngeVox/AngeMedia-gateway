@@ -3,7 +3,8 @@ import { t } from '../../i18n.js';
 import { badge, statusBadge } from '../../components/badges.js';
 import { button } from '../../components/buttons.js';
 import { el, mount } from '../../components/dom.js';
-import { doubleConfirmModal } from '../../components/modal.js?v=web-studio-2j';
+import { select, field } from '../../components/forms.js';
+import { recordCleanupModal } from '../../components/record-cleanup.js';
 import { pageHeader, panel, metricCard } from '../../components/page.js';
 import { emptyState, errorState, loadingState } from '../../components/states.js';
 import { toast } from '../../components/toast.js';
@@ -28,7 +29,7 @@ function compactMeta(items) {
   return el('div', { class: 'diagnostics-kv-list' }, items.map((item) =>
     el('div', { class: 'diagnostics-kv' },
       el('span', {}, item.label),
-      el('strong', {}, safeText(item.value, 96)),
+      el('strong', {}, safeText(item.value, item.limit || 96)),
     ),
   ));
 }
@@ -53,6 +54,13 @@ function providerList(items) {
       safeBadge(item.enabled ? t('providers.enabled') : t('providers.disabled'), item.enabled ? 'success' : 'muted'),
     ),
   ));
+}
+
+function directoryStatus(item) {
+  if (!item || item.exists == null) return t('diagnostics.unknown');
+  if (!item.exists) return t('diagnostics.missing');
+  if (item.is_directory === false) return t('diagnostics.notDirectory');
+  return item.is_directory === true ? t('diagnostics.directoryPresent') : t('diagnostics.unknown');
 }
 
 function failedJobs(items) {
@@ -96,20 +104,10 @@ function maintenanceSummary(summary, reload) {
   const jobs = maintenance.jobs || {};
   const assistant = maintenance.assistant || {};
   const cleanableTotal = Number(jobs.jobs || 0) + Number(assistant.sessions || 0);
-  const cleanup = () => doubleConfirmModal({
-    title: t('diagnostics.retentionCleanTitle'),
-    message: t('diagnostics.retentionCleanMessage'),
-    secondMessage: t('diagnostics.retentionCleanSecondMessage'),
-    confirmText: t('diagnostics.retentionConfirmText'),
-    confirmLabel: t('diagnostics.retentionCleanAction'),
-    cancelLabel: t('common.cancel'),
-    danger: true,
-    onConfirm: async ({ isActive }) => {
-      const result = await api.post('/admin/maintenance/retention/clean', {
-        older_than_days: 30,
-        limit: 500,
-        confirm: t('diagnostics.retentionConfirmText'),
-      });
+  const batch = select([50,100,250,500].map((value) => ({value, label: String(value)})), {value: 500});
+  const cleanup = () => recordCleanupModal({
+    kind: 'retention', selection: { older_than_days: 30, limit: Number(batch.value) },
+    onDone: async (result, isActive) => {
       if (!isActive()) return;
       const deleted = result?.data?.deleted || {};
       toast(`${t('diagnostics.retentionCleanDone')} ${Number(deleted.deleted_jobs || 0)} / ${Number(deleted.deleted_assistant_sessions || 0)}`, 'success');
@@ -124,6 +122,7 @@ function maintenanceSummary(summary, reload) {
       { label: t('diagnostics.retentionAssistantSessions'), value: String(assistant.sessions || 0) },
       { label: t('diagnostics.retentionMediaDeleted'), value: String(maintenance.media_files_deleted || 0) },
     ]),
+    field(t('cleanup.batchLimit'), batch),
     el('div', { class: 'action-row' },
       button(t('diagnostics.retentionCleanAction'), {
         variant: 'danger',
@@ -132,6 +131,10 @@ function maintenanceSummary(summary, reload) {
       }),
     ),
   );
+}
+
+function diagnosticPanel(options, ...children) {
+  return panel(options, el('div', { class: 'panel-body form-stack' }, ...children));
 }
 
 function renderDiagnostics(content, summary, reload) {
@@ -179,7 +182,7 @@ function renderDiagnostics(content, summary, reload) {
       }),
     ),
     el('div', { class: 'diagnostics-grid' },
-      panel({ title: t('diagnostics.runtime'), className: 'diagnostics-section' },
+      diagnosticPanel({ title: t('diagnostics.runtime'), className: 'diagnostics-section' },
         compactMeta([
           { label: t('diagnostics.app'), value: safeText(summary.runtime?.app || '-', 80) },
           { label: t('diagnostics.version'), value: safeText(summary.runtime?.version || '-', 40) },
@@ -187,7 +190,7 @@ function renderDiagnostics(content, summary, reload) {
           { label: t('diagnostics.summary'), value: t('diagnostics.safeSummary') },
         ]),
       ),
-      panel({ title: t('diagnostics.queue'), className: 'diagnostics-section' },
+      diagnosticPanel({ title: t('diagnostics.queue'), className: 'diagnostics-section' },
         compactMeta([
           { label: t('diagnostics.backend'), value: safeText(queue.backend || '-', 48) },
           { label: t('diagnostics.taskQueue'), value: safeText(queue.task_queue || '-', 64) },
@@ -200,31 +203,33 @@ function renderDiagnostics(content, summary, reload) {
           { label: t('jobs.status'), value: statusSummary(statusCounts) },
         ]),
       ),
-      panel({ title: t('diagnostics.storage'), className: 'diagnostics-section' },
+      diagnosticPanel({ title: t('diagnostics.storage'), className: 'diagnostics-section' },
         compactMeta([
           { label: t('diagnostics.database'), value: t(`diagnostics.${summary.database?.state || 'unknown'}`) },
-          { label: t('diagnostics.generated'), value: summary.media?.generated?.exists ? t('diagnostics.ok') : t('diagnostics.missing') },
-          { label: t('diagnostics.uploads'), value: summary.media?.uploads?.exists ? t('diagnostics.ok') : t('diagnostics.missing') },
-          { label: t('diagnostics.summary'), value: t('diagnostics.safeSummary') },
+          { label: t('diagnostics.generated'), value: directoryStatus(summary.media?.generated) },
+          { label: t('diagnostics.uploads'), value: directoryStatus(summary.media?.uploads) },
+          { label: t('diagnostics.generatedUrl'), value: summary.media?.generated_url?.prefix || '-', limit: 512 },
         ]),
+        ['local', 'invalid'].includes(summary.media?.generated_url?.scope)
+          ? el('p', { class: 'field-help' }, t(`diagnostics.generatedUrl.${summary.media.generated_url.scope}`)) : null,
       ),
-      panel({ title: t('diagnostics.providers'), className: 'diagnostics-section' },
+      diagnosticPanel({ title: t('diagnostics.providers'), className: 'diagnostics-section' },
         el('div', { class: 'diagnostics-chip-row' },
           safeBadge(`${t('diagnostics.builtinProviders')} ${(providerSummary.builtin || []).length}`, 'info'),
           safeBadge(`${t('diagnostics.customProviders')} ${custom.total || 0}`, 'violet'),
         ),
         providerList(customProviders),
       ),
-      panel({ title: t('diagnostics.recentFailedJobs'), className: 'diagnostics-section diagnostics-section-wide' },
+      diagnosticPanel({ title: t('diagnostics.recentFailedJobs'), className: 'diagnostics-section diagnostics-section-wide' },
         failedJobs(summary.recent_failed_jobs),
       ),
-      panel({ title: t('diagnostics.dispatches'), className: 'diagnostics-section diagnostics-section-wide' },
+      diagnosticPanel({ title: t('diagnostics.dispatches'), className: 'diagnostics-section diagnostics-section-wide' },
         el('div', { class: 'diagnostics-chip-row' },
           Object.entries(summary.dispatches?.status_counts || {}).map(([key, value]) => statusBadge(key, `${safeText(key, 32)} ${value}`)),
         ),
         dispatchErrors(summary.dispatches),
       ),
-      panel({ title: t('diagnostics.maintenance'), className: 'diagnostics-section diagnostics-section-wide' },
+      diagnosticPanel({ title: t('diagnostics.maintenance'), className: 'diagnostics-section diagnostics-section-wide' },
         maintenanceSummary(summary, reload),
       ),
     ),

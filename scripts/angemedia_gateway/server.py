@@ -3,6 +3,10 @@ from __future__ import annotations
 
 import uvicorn
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+
+from .providers.catalog.snapshot import CatalogSnapshotUnavailable
+from .routes.catalog_context import RequestCatalogScope
 from fastapi.staticfiles import StaticFiles
 
 from . import config as C
@@ -27,7 +31,19 @@ class RevalidatingStaticFiles(StaticFiles):
         return self.snapshot.asset(path, scope)
 
 
+# Converge direct image records whose process no longer owns the request.
+from .services.sync_image_recovery import recover_interrupted_sync_images
+recover_interrupted_sync_images()
+
 app = FastAPI(title="AngeMedia Gateway", version=__version__, lifespan=assistant_lifespan)
+app.add_middleware(RequestCatalogScope)
+
+
+@app.exception_handler(CatalogSnapshotUnavailable)
+async def unavailable_catalog(request, exc):
+    return JSONResponse(status_code=503, content={"detail": {"code": "catalog_snapshot_unavailable"}})
+
+
 if C.FRONTEND_DIR.exists():
     app.mount("/assets", RevalidatingStaticFiles(directory=str(C.FRONTEND_DIR / "assets"), snapshot=studio_assets()), name="assets")
 

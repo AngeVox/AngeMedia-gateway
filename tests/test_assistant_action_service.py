@@ -52,6 +52,31 @@ class ActionServiceTest(ActionFixture, unittest.TestCase):
         self.assertEqual(self.counts(), (0, 0, 0))
         self.assertTrue(self.confirm(new)['created'])
 
+    def test_revision_replay_discovered_after_prepare_projects_only_historical_receipt(self):
+        old = self.propose(); key = uuid4().hex
+        blue = {'prompt': 'blue', 'model': 'kolors', 'size': '1024x2048'}
+        another = AssistantActionService(db_path=self.service.db_path, clock=lambda: self.now, ttl_ms=1000)
+        prepare = self.service.preparer.prepare
+
+        def finish_elsewhere(*args):
+            candidate = prepare(*args)
+            another.revise(old['id'], 1, key, 'image', blue, access=self.alice)
+            latest = another.revise(old['id'], 2, uuid4().hex, 'image',
+                {'prompt': 'red', 'model': 'kolors', 'size': '1024x1024'}, access=self.alice)['action']
+            self.assertTrue(self.confirm(latest, service=another)['created'])
+            return candidate
+
+        with patch.object(self.service.preparer, 'prepare', side_effect=finish_elsewhere):
+            replay = self.service.revise(old['id'], 1, key, 'image', blue, access=self.alice)
+        receipt = replay['action']
+        self.assertFalse(replay['created'])
+        self.assertEqual((receipt['version'], receipt['current_version'], receipt['status']), (2, 3, 'superseded'))
+        self.assertEqual(receipt['review']['request']['prompt'], 'blue')
+        self.assertIsNone(receipt['job'])
+        self.assertIsNone(receipt['confirmed_at'])
+        self.assertEqual(receipt['confirmed_acknowledgements'], [])
+        self.assertEqual(self.counts(), (1, 1, 1))
+
     def test_wrong_binding_and_model_confirmed_true_cannot_authorize(self):
         action = self.propose()
         self.assert_code('invalid_confirmation', self.service.confirm, action['id'], {'confirmed': True}, access=self.alice)

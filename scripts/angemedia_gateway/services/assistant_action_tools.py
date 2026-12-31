@@ -9,12 +9,12 @@ from langchain_core.tools import InjectedToolArg, StructuredTool
 from pydantic import Field, create_model
 
 from ..assistant_execution import RunExecution
-from .assistant_action_specs import ACTION_TOOLS
+from .assistant_action_specs import ACTION_TOOLS, CatalogImageProposalArgs
 from .assistant_action_tool_executor import execute_action_tool
 
 
-def _tool(spec):
-    schema = create_model(spec.name + 'RuntimeArgs', __base__=spec.schema,
+def _tool(spec, schema=None):
+    schema = create_model(spec.name + 'RuntimeArgs', __base__=schema or spec.schema,
         runtime=(Annotated[Any, InjectedToolArg], Field(default=None, exclude=True)))
 
     async def invoke(runtime: ToolRuntime[RunExecution], **arguments):
@@ -27,6 +27,16 @@ def _tool(spec):
         args_schema=schema, metadata={'read_only': 'proposal_write' not in spec.effects, 'effects': list(spec.effects)})
 
 
-@lru_cache(maxsize=1)
-def action_tools():
-    return tuple(_tool(spec) for spec in ACTION_TOOLS)
+@lru_cache(maxsize=2)
+def _standard_action_tools(builtin_image=False):
+    return tuple(_tool(spec, CatalogImageProposalArgs if builtin_image and spec.name == 'propose_image' else None)
+                 for spec in ACTION_TOOLS)
+
+
+def action_tools(*, builtin_image=False, image_schema=None):
+    if image_schema is None:
+        return _standard_action_tools(builtin_image)
+    # Dynamic schema classes belong to this run's immutable catalog snapshot.
+    # Never store them in the shared cached tool set.
+    return tuple(_tool(spec, image_schema) if spec.name == 'propose_image' else tool
+                 for spec, tool in zip(ACTION_TOOLS, _standard_action_tools()))

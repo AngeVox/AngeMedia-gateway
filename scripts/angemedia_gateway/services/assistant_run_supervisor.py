@@ -4,15 +4,19 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from dataclasses import replace
 
 from ..assistant_async import settle_on_cancel
 from ..assistant_execution import RunExecution, RunResult
 from ..assistant_runtime_contract import (
-    TERMINAL_RUN_STATUSES, RunBudgetExceeded, RunBusy, RunClosed, RunLeaseLost, RunNotFound,
+    TERMINAL_RUN_STATUSES, RunBudgetExceeded, RunBusy, RunClosed, RunDeadlineReached, RunLeaseLost, RunNotFound,
 )
 from ..repositories.assistant_runtime import AssistantRunRepository
+from .assistant_recovery_loop import is_sqlite_contention, poll_recovery
 
 LOGGER = logging.getLogger(__name__)
 Runner = Callable[[RunExecution], Awaitable[RunResult]]
@@ -93,35 +97,79 @@ class AssistantRunSupervisor:
         except RunNotFound:
             return None
 
-    async def _monitor(self, context, deadline, signal):
-        loop = asyncio.get_running_loop()
+    async def _owned_write(self, function, context, *, renewal_until=None, **kwargs):
+        """Retry a rolled-back, fenced runtime transaction. Never re-enter the runner."""
         while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                return "deadline"
             try:
-                await asyncio.wait_for(signal.wait(), min(self.heartbeat_ms / 1000, remaining))
-                return "lease_lost"
+                return await self._db(function, context.lease, **kwargs)
+            except sqlite3.OperationalError as exc:
+                if not is_sqlite_contention(exc):
+                    raise
+                if context.lease.deadline_reached(self.repository.clock(), context.deadline_ms):
+                    raise RunDeadlineReached("运行总体时限已到达") from exc
+                if renewal_until is not None and time.monotonic() >= renewal_until:
+                    raise RunLeaseLost("无法及时确认续租") from exc
+                await asyncio.sleep(min(0.25, self.heartbeat_ms / 1000))
+
+    async def _monitor(self, context, signal, renewal_until):
+        # Heartbeats may wait for SQLite. The supervisor's deadline does not wait for them.
+        while True:
+            try:
+                await asyncio.wait_for(signal.wait(), self.heartbeat_ms / 1000)
+                return False
             except asyncio.TimeoutError:
                 pass
-            if loop.time() >= deadline:
-                return "deadline"
+            if context.lease.deadline_reached(self.repository.clock(), context.deadline_ms):
+                return True
             try:
-                await self._db(self.repository.renew, context.lease, lease_ms=self.lease_ms)
+                started = time.monotonic()
+                await self._owned_write(self.repository.renew, context, renewal_until=renewal_until, lease_ms=self.lease_ms)
+                # Conservative local bound. Only the durable lease fence authorizes actual writes.
+                renewal_until = started + self.lease_ms / 1000
+            except RunDeadlineReached:
+                return True
             except (RunLeaseLost, RunNotFound, ValueError):
-                return "lease_lost"
+                return False
 
     async def _execute(self, run_id, signal):
         lease = context = worker = monitor = None
+        deadline_ms = None
+        timeout_settled = False
+        worker_stop_sent = False
+
+        async def settle_timeout():
+            nonlocal timeout_settled
+            # Only the same owner generation can persist a timeout, even after lease expiry.
+            with suppress(RunLeaseLost, RunNotFound):
+                await self._db(self.repository.timeout_owned, lease)
+            timeout_settled = True
+
+        async def stop_and_read(deadline_observed=False):
+            nonlocal worker_stop_sent
+            if context is not None:
+                context._stopped.set()
+            # Do not make local cancellation wait for the terminal write or a busy heartbeat.
+            # A provider's already-accepted request is not retracted by canceling our await.
+            if worker is not None and not worker.done():
+                worker.cancel()
+                worker_stop_sent = True
+            if lease is not None and (deadline_observed or lease.deadline_reached(self.repository.clock(), deadline_ms)):
+                await settle_timeout()
+            return await self._latest(run_id)
+
         try:
             run = await self._db(self.repository.get, run_id)
             if run["status"] in TERMINAL_RUN_STATUSES:
                 return run
 
+            deadline_ms = run["deadline_ms"]
+            deadline = time.monotonic() + max(0, (deadline_ms - self.repository.clock()) / 1000)
+
             async def acquire():
                 nonlocal lease
                 # 赋值发生在受保护任务内，取得租约期间的取消不会丢失清理凭据。
-                lease = await asyncio.to_thread(self.repository.claim, run_id, lease_ms=self.lease_ms)
+                claimed = await asyncio.to_thread(self.repository.claim, run_id, lease_ms=self.lease_ms)
+                lease = replace(claimed, monotonic_deadline=deadline)
 
             try:
                 await settle_on_cancel(acquire())
@@ -129,22 +177,29 @@ class AssistantRunSupervisor:
                 await self._db(self.repository.expire_due, session_id=run["session_id"])
                 return await self._latest(run_id)
             run = await self._db(self.repository.get, run_id)
+            renewal_until = time.monotonic() + self.lease_ms / 1000
             await self._db(self.repository.renew, lease, lease_ms=self.lease_ms)
-            deadline = asyncio.get_running_loop().time() + max(0, (run["deadline_ms"] - self.repository.clock()) / 1000)
-            context = RunExecution(lease, json.loads(run["input_json"]), run["deadline_ms"], self.repository)
-            monitor = asyncio.create_task(self._monitor(context, deadline, signal))
+            context = RunExecution(lease, json.loads(run["input_json"]), deadline_ms, self.repository)
+            monitor = asyncio.create_task(self._monitor(context, signal, renewal_until))
             worker = asyncio.create_task(self.runner(context))
-            done, _ = await asyncio.wait((monitor, worker), return_when=asyncio.FIRST_COMPLETED)
+            while True:
+                done, _ = await asyncio.wait((monitor, worker),
+                    timeout=max(0, deadline - time.monotonic()), return_when=asyncio.FIRST_COMPLETED)
+                # Event-loop timers can wake a little early; recheck the actual deadline.
+                deadline_observed = lease.deadline_reached(self.repository.clock(), deadline_ms)
+                if done or deadline_observed:
+                    break
             if monitor in done:
-                reason = monitor.result()
-                context._stopped.set()
-                if reason == "deadline":
-                    await self._db(self.repository.timeout_owned, lease)
-                return await self._latest(run_id)
+                deadline_observed = monitor.result() or deadline_observed
+                return await stop_and_read(deadline_observed)
+            if deadline_observed:
+                return await stop_and_read(True)
             try:
                 result = worker.result()
+            except RunDeadlineReached:
+                return await stop_and_read(True)
             except (RunLeaseLost, RunBudgetExceeded):
-                return await self._latest(run_id)
+                return await stop_and_read()
             except asyncio.CancelledError:
                 result = RunResult("failed", {"error_code": "engine_canceled"})
             except Exception:
@@ -153,26 +208,34 @@ class AssistantRunSupervisor:
             if not isinstance(result, RunResult):
                 result = RunResult("failed", {"error_code": "invalid_engine_result"})
             try:
-                return await self._db(self.repository.finish, lease, status=result.status, output=result.output, answer=result.answer)
+                return await self._owned_write(self.repository.finish, context, status=result.status, output=result.output, answer=result.answer)
             except (TypeError, ValueError):
-                return await self._db(self.repository.finish, lease, status="failed", output={"error_code": "invalid_engine_result"})
+                return await self._owned_write(self.repository.finish, context, status="failed", output={"error_code": "invalid_engine_result"})
+        except RunDeadlineReached:
+            return await stop_and_read(True)
         except (RunLeaseLost, RunNotFound):
-            # 接管、归档、预算或外部取消已改变持久状态，旧执行不能覆盖它。
-            return await self._latest(run_id)
+            # 到期收尾只允许当前代际；接管、归档、预算或取消后的旧执行不能覆盖状态。
+            return await stop_and_read()
         finally:
             async def cleanup():
                 if context is not None:
                     context._stopped.set()
                 children = [task for task in (worker, monitor) if task is not None]
                 for task in children:
-                    if not task.done():
+                    if not task.done() and not (task is worker and worker_stop_sent):
                         task.cancel()
                 if children:
                     # 等待合作式引擎及数据库收尾；未退出的执行继续占用本地容量。
                     await asyncio.gather(*children, return_exceptions=True)
-                if lease is not None:
+                if lease is not None and not timeout_settled:
                     with suppress(RunLeaseLost, RunNotFound, ValueError):
-                        await asyncio.to_thread(self.repository.pause, lease)
+                        if lease.deadline_reached(self.repository.clock(), deadline_ms):
+                            await settle_timeout()
+                        else:
+                            try:
+                                await asyncio.to_thread(self.repository.pause, lease)
+                            except RunDeadlineReached:
+                                await settle_timeout()
             await settle_on_cancel(cleanup())
 
     async def recover_once(self, *, limit: int = 100) -> int:
@@ -199,12 +262,7 @@ class AssistantRunSupervisor:
             raise RuntimeError("控制器已启动或关闭")
         self._serving = True
         try:
-            while not stop.is_set():
-                await self.recover_once()
-                try:
-                    await asyncio.wait_for(stop.wait(), interval_ms / 1000)
-                except asyncio.TimeoutError:
-                    pass
+            await poll_recovery(self.recover_once, stop, interval_ms / 1000)
         finally:
             self._serving = False
             await self.aclose()

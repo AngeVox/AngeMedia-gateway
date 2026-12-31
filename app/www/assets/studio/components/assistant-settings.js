@@ -40,6 +40,19 @@ export function createAssistantSettings({ onSaved, onClose, closeLabel = t('comm
   const keyInput = input({ type: 'password', autocomplete: 'new-password', placeholder: t('assistantSettings.keyPlaceholder') });
   const emptyKeyToggle = toggle(t('assistantSettings.noApiKey'), { checked: false });
   const emptyKeyInput = emptyKeyToggle.querySelector('input');
+  const policyControls = [
+    ['allow_paid', 'allowPaid'], ['allow_agnes', 'allowAgnes'],
+  ].map(([key, name]) => {
+    const label = toggle(t('assistantSettings.' + name), { name: key, 'aria-describedby': 'assistant-policy-help' });
+    return { key, name, label, input: label.querySelector('input'), saved: undefined };
+  });
+  function showPolicies(assistant) {
+    for (const item of policyControls) {
+      item.saved = assistant?.[item.key];
+      item.label.hidden = typeof item.saved !== 'boolean';
+      item.input.checked = item.saved === true;
+    }
+  }
   const modelInput = input({ type: 'text', autocomplete: 'off', placeholder: t('assistantSettings.modelPlaceholder') });
   const modelSelectWrap = el('div', { class: 'assistant-model-select-wrap' });
   const status = el('p', { class: 'assistant-settings-status assistant-settings-status-muted',
@@ -65,6 +78,7 @@ export function createAssistantSettings({ onSaved, onClose, closeLabel = t('comm
       if (disposed) return;
       const assistant = config?.assistant || {};
       enabledInput.checked = assistant.enabled === true;
+      showPolicies(assistant);
       baseUrlInput.value = assistant.llm_base_url || '';
       modelInput.value = assistant.llm_model || '';
       ready = true;
@@ -149,20 +163,30 @@ export function createAssistantSettings({ onSaved, onClose, closeLabel = t('comm
     }
     busy = true; syncControls();
     try {
-      await saveAssistantSettings({
+      const changed = Object.fromEntries(policyControls.filter(item => typeof item.saved === 'boolean'
+        && item.input.checked !== item.saved).map(item => [item.name, item.input.checked]));
+      const saved = await saveAssistantSettings({
+        ...changed,
         enabled: enabledInput.checked,
         baseUrl,
         apiKey: keyInput.value,
         model,
       });
-      if (!disposed) { keyInput.value = ''; emptyKeyInput.checked = false; }
+      if (!disposed) { showPolicies(saved?.assistant); keyInput.value = ''; emptyKeyInput.checked = false; }
       // 保存已经到达服务端；即使用户返回对话，也应刷新仍在使用的运行配置。
       await onSaved?.();
       if (disposed) return;
       setStatus(status, t('assistantSettings.saved'), 'success');
       toast(t('assistantSettings.saved'), 'success');
     } catch (error) {
-      if (!disposed) setStatus(status, safeErrorMessage(error, t('assistantSettings.saveError')), 'danger');
+      if (!disposed) {
+        // A rejected or ambiguous write must not leave a new permission looking saved.
+        if (policyControls.some(item => typeof item.saved === 'boolean' && item.input.checked !== item.saved)) {
+          policyControls.forEach(item => { item.input.checked = item.saved === true; });
+          if (!error.status || error.status >= 500 || error.status === 408) ready = false;
+        }
+        setStatus(status, safeErrorMessage(error, t('assistantSettings.saveError')), 'danger');
+      }
     } finally {
       busy = false; syncControls();
     }
@@ -185,6 +209,9 @@ export function createAssistantSettings({ onSaved, onClose, closeLabel = t('comm
     field(t('assistantSettings.baseUrl'), baseUrlInput, { help: t('assistantSettings.baseUrlHelp') }),
     field(t('assistantSettings.apiKey'), keyInput, { help: t('assistantSettings.keyHelp') }),
     emptyKeyToggle,
+    el('fieldset', { class: 'assistant-policy-settings' },
+      el('legend', {}, t('assistantSettings.mediaPolicy')), ...policyControls.map(item => item.label),
+      el('p', { class: 'field-help', id: 'assistant-policy-help' }, t('assistantSettings.mediaPolicyHelp'))),
     field(t('assistantSettings.model'), modelInput, { help: t('assistantSettings.modelHelp') }),
     modelSelectWrap,
     status,

@@ -9,6 +9,7 @@ from uuid import UUID, uuid5
 
 from .. import config as C
 from ..db.connection import db_transaction
+from .worker_claim import worker_claim_transaction
 from ..layered_images import LAYER_MODEL
 from ..media_execution_scope import MediaExecutionRejected
 from ..providers.errors import ProviderProtocolError
@@ -103,7 +104,7 @@ class LayerImageWorker:
         self._dispatch(conn, message, "asset_import", message.attempt + 1, now)
 
     def _claim_submit(self, message, job):
-        with db_transaction(immediate=True) as conn:
+        with worker_claim_transaction() as conn:
             current = get_job(job["id"], conn=conn)
             if current is None or current["stage"] != message.stage or current["status"] not in {"queued", "running"}:
                 raise LayerLeaseLost()
@@ -176,7 +177,7 @@ class LayerImageWorker:
             return self._result(message, "stale")
 
     def _claim_import(self, message, job):
-        with db_transaction(immediate=True) as conn:
+        with worker_claim_transaction() as conn:
             current = get_job(job["id"], conn=conn)
             if current is None or current["stage"] != message.stage or current["status"] != "running":
                 raise LayerLeaseLost()

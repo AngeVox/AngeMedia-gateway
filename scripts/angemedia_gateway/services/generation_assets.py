@@ -7,7 +7,11 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
+from .video_file_proof import VideoFileProof
+from .image_delivery import ImageFileProof
+from ..image_validation import InvalidGeneratedImage, validate_image_file
 from .. import config as C
+from ..video_container import validate_video_file, InvalidVideoContainer
 from ..job_sanitizer import sanitized_json
 from ..repositories.assets import save_asset
 
@@ -33,7 +37,7 @@ def generated_output_file(local_path: str) -> Path | None:
     if not local_path:
         return None
     path = Path(local_path)
-    if not path.exists() or not path.is_file():
+    if path.is_symlink() or not path.exists() or not path.is_file():
         return None
     try:
         resolved = path.resolve()
@@ -45,10 +49,27 @@ def generated_output_file(local_path: str) -> Path | None:
 
 def generated_asset_url(asset: dict[str, Any]) -> str | None:
     """作品记录和真实输出文件都存在时才公开本地链接。"""
+    if asset.get("media_type") == "image":
+        from .image_availability import image_catalog_url
+        return image_catalog_url(asset)
     url = str(asset.get('url_path') or '')
     if not url.startswith('/generated/') or '?' in url or '#' in url:
         return None
-    return url if generated_output_file(str(C.OUTPUT_DIR / url[len('/generated/'):])) else None
+    from .generated_visibility import generated_path_readable
+    from ..storage_files import storage_parts
+    try:
+        relative = url[len('/generated/'):]
+        if not generated_path_readable(C.OUTPUT_DIR.resolve(), storage_parts(relative)):
+            return None
+    except ValueError:
+        return None
+    path = generated_output_file(str(C.OUTPUT_DIR / relative))
+    if path and (asset.get("media_type") == "video" or path.suffix.lower() in {".mp4", ".mov", ".webm", ".mkv"}):
+        try:
+            validate_video_file(path)
+        except (OSError, InvalidVideoContainer):
+            return None
+    return url if path else None
 
 
 def generated_output_files(result: dict[str, Any], media_type: str) -> list[Path]:
@@ -71,11 +92,33 @@ def save_generated_asset(
     job_id: str | None = None,
     save_asset_func: Callable[..., None] = save_asset,
     conn: sqlite3.Connection | None = None,
+    video_proof: VideoFileProof | None = None,
+    image_proof: ImageFileProof | None = None,
 ) -> int:
+    if media_type == "video" and conn is not None and video_proof is None:
+        raise ValueError("Transactional video registration requires a prepared file")
+    if video_proof is not None:
+        video_proof.require_current(result.get("local_path") or "", job_id=job_id)
+        files = (video_proof.path,)
+    elif image_proof is not None:
+        paths = generated_local_paths(result, "image")
+        if media_type != "image" or len(paths) != 1:
+            raise InvalidGeneratedImage("Image registration proof does not match the result")
+        image_proof.require_current(paths[0], job_id=job_id)
+        files = (image_proof.path,)
+    else:
+        files = generated_output_files(result, media_type)
+        if media_type == "image" and files and conn is not None:
+            raise InvalidGeneratedImage("Transactional image registration requires a prepared file")
     saved = 0
-    for path in generated_output_files(result, media_type):
+    for path in files:
+        if media_type == "video" and video_proof is None:
+            validate_video_file(path)
+        if media_type == "image" and image_proof is None:
+            validate_image_file(path, max_bytes=C.MEDIA_DOWNLOAD_MAX_BYTES, svg=path.suffix.lower()==".svg")
         filename = path.name
-        relative_path = path.relative_to(C.OUTPUT_DIR.resolve()).as_posix()
+        proof = video_proof or image_proof
+        relative_path = proof.relative_path if proof is not None else path.relative_to(C.OUTPUT_DIR.resolve()).as_posix()
         kwargs = dict(
             id=uuid.uuid4().hex,
             filename=filename,
@@ -84,7 +127,7 @@ def save_generated_asset(
             url_path=f"/generated/{relative_path}",
             media_type=media_type,
             source="generated",
-            size=path.stat().st_size,
+            size=proof.size if proof is not None else path.stat().st_size,
             prompt=prompt,
             model=model,
             provider=provider,

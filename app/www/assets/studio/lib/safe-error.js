@@ -1,5 +1,10 @@
 import { safeText } from './security.js';
 
+// Connection checks report local storage errors separately from upstream failures.
+export function connectionCheckErrorKey(code) {
+  return code === 'provider_connection_evidence_unavailable' ? 'providers.connectionEvidenceUnavailable' : null;
+}
+
 export function safeErrorMessage(error, fallback) {
   const hint = error?.safe?.human_hint;
   if (hint) return safeText(hint, 180);

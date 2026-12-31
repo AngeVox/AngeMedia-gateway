@@ -10,15 +10,22 @@ from .. import config as C
 from ..helpers import now_iso
 from ..schemas import ImageRequest, VideoRequest
 from .image_execution import ImageExecutionPlan, ImageExecutionResult
-from .video_asset_import import VideoAssetImportResult
+from .video_asset_import import VideoAssetImportResult, VideoResultMissingUrl
 from .video_execution import VideoPollResult, VideoSubmitResult
 
-_PNG_1X1 = (
-    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
-    b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc\xf8\xff"
-    b"\xff?\x00\x05\xfe\x02\xfeA\xe2&\xb9\x00\x00\x00\x00IEND\xaeB`\x82"
+# Fully valid 1x1 PNG (the previous fixture contained a bad IDAT checksum).
+_PNG_1X1 = bytes.fromhex(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4'
+    '890000000d4944415478da6364f8cf500f00038601805a347d6b0000000049454e44ae426082'
 )
-_SMOKE_MP4_BYTES = b"queue smoke local video fixture\n"
+_SMOKE_MP4 = Path(__file__).with_name("fixtures") / "queue-smoke.mp4"
+
+
+def _smoke_video_url(task_id: str) -> str:
+    # A syntactically valid receipt for real delivery decisions. The reserved
+    # .invalid suffix cannot identify a real provider; the fake import writes
+    # a local fixture instead of issuing any outbound request.
+    return f"https://queue-smoke.invalid/{task_id}.mp4"
 
 
 def queue_smoke_enabled() -> bool:
@@ -72,15 +79,18 @@ class FakeQueueSmokeVideoExecutor:
         return VideoPollResult(
             task_id=task_id,
             provider_status="completed",
-            video_url=None,
+            video_url=_smoke_video_url(task_id),
             duration_ms=1,
         )
 
 
 class FakeQueueSmokeVideoImporter:
-    async def import_completed(self, task_id: str, poll_result: VideoPollResult) -> VideoAssetImportResult:
+    async def import_completed(self, task_id: str, poll_result: VideoPollResult, *, storage_id: str) -> VideoAssetImportResult:
+        if poll_result.video_url != _smoke_video_url(task_id):
+            raise VideoResultMissingUrl("fake video receipt is missing its fixture URL")
         C.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        filename = f"{task_id}.mp4"
+        from ..media_filenames import stable_filename
+        filename = stable_filename("video_agnes", "", ".mp4", stable_id=storage_id)
         path = C.OUTPUT_DIR / filename
         _write_local_video_fixture(path)
         return VideoAssetImportResult(
@@ -97,5 +107,5 @@ class FakeQueueSmokeVideoImporter:
 
 
 def _write_local_video_fixture(path: Path) -> None:
-    path.write_bytes(_SMOKE_MP4_BYTES)
+    path.write_bytes(_SMOKE_MP4.read_bytes())
 

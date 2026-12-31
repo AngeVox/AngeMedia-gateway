@@ -1,60 +1,46 @@
 import { defaultImageRouteReady, providerAvailability } from '../../lib/capabilities.js';
 import { api } from '../../api.js';
 import { t } from '../../i18n.js';
-import { button } from '../../components/buttons.js';
+import { renderUnconfirmedSubmission } from '../../components/submission-notice.js';
+import { button, linkButton } from '../../components/buttons.js';
 import { el, mount } from '../../components/dom.js';
 import { field, input, select, textarea } from '../../components/forms.js';
 import { pageHeader, panel } from '../../components/page.js';
 import { applyAssistantPlanPrefill, openAssistantPlanner } from '../../components/assistant-planner.js?v=web-studio-2j';
 import { openPromptCopilot } from '../../components/prompt-copilot.js?v=web-studio-2j';
+import { confirmModal } from '../../components/modal.js?v=web-studio-2j';
+import { toast } from '../../components/toast.js';
 import { errorState, loadingState } from '../../components/states.js';
 import { safeErrorMessage } from '../../lib/safe-error.js';
 import { navigate, createRenderScope, createPendingScope, bindViewResources } from '../../router.js';
 import { captureSessionScope } from '../../auth.js';
+import { openCreationDraft, restoreControl, scalarControls, restoreScalars } from '../../lib/creation-drafts.js';
 import { prepareConnectionEvidence } from '../providers/connection-evidence.js';
 import {
   buildCatalogState,
-  catalogProviderValue,
   customProviderOperationModel,
   loadCatalog,
   loadProviders,
   providerOptions,
+  selectedImageRoute,
 } from './catalog-state.js';
 import { operationSupportsSize } from './operation-capabilities.js';
 import { createOperationControls } from './operation-controls.js?v=web-studio-2j';
 import { createProviderModelControls, providerHelpKeyForMode } from './provider-model-controls.js';
 import { buildGenerationPayload } from './payload.js';
-import { loadImageReferenceAssets } from './reference-assets.js';
 import {
   renderResultEmpty,
   renderResultError,
   renderResultLoading,
   renderResultQueued,
 } from './result-preview.js';
-import { loadRecentImageJobs, recentImagesPanel } from './recent-jobs.js';
+import { recentImagesPanel } from './recent-jobs.js';
 import { filterAccountImageModels, MODELSCOPE_PROVIDER_ID, modelScopeDirectoryMessage } from './modelscope-directory.js';
 
-function normalizedModelHint(value) {
-  return String(value || '').trim().toLowerCase();
-}
-
-function modelMatchesHint(model, hint) {
-  const normalized = normalizedModelHint(hint);
-  if (!normalized || !model) return false;
-  const candidates = [
-    model.id,
-    model.provider_model,
-    ...(Array.isArray(model.aliases) ? model.aliases : []),
-  ].map(normalizedModelHint).filter(Boolean);
-  return candidates.some((candidate) => (
-    candidate === normalized ||
-    candidate.endsWith(`/${normalized}`) ||
-    normalized.endsWith(`/${candidate}`)
-  ));
-}
-
-function buildPage(catalog, customProviders, recentJobs, referenceAssets, providerLoadFailed, isViewActive) {
-  let submitting = false;
+function buildPage(catalog, customProviders, recent, providerLoadFailed, isViewActive) {
+  let submitting = false, draftNeedsReview = false;
+  const draftStore = openCreationDraft('image', captureSessionScope());
+  const draft = draftStore.read();
   const { catalogModels, catalogProviders } = buildCatalogState(catalog, customProviders);
   const modelScopeProvider = catalogProviders.find(provider => provider.id === MODELSCOPE_PROVIDER_ID);
   const savedDirectory = modelScopeProvider?.runtime?.model_directory;
@@ -80,16 +66,23 @@ function buildPage(catalog, customProviders, recentJobs, referenceAssets, provid
   });
   const resultPanel = el('div', { class: 'result-frame' });
   const selectionSummary = el('div', { class: 'video-summary-frame' });
-  const providerStatus = el('p', { class: providerLoadFailed ? 'error-text' : 'field-help' },
+  const providerStatus = el('p', { class: providerLoadFailed ? 'error-text' : 'field-help', role: 'status' },
     providerLoadFailed ? t('generateImage.providerLoadFailed') : t('generateImage.providerHelp'),
   );
   const refreshDirectory = button(t('generateImage.modelScopeRefresh'), {
     size: 'sm', variant: 'secondary', onClick: refreshModelDirectory,
   });
   refreshDirectory.hidden = true;
+  const configureChannel = linkButton(t('providers.title'), '#/providers', { size: 'sm' });
+  const availability = el('div', { class: 'creation-availability' }, providerStatus, configureChannel, refreshDirectory);
   const sizeCapabilityWarning = el('p', { class: 'field-help' }, t('generateImage.sizeCapabilityUnknown'));
   const operationControlsTarget = el('div', { class: 'form-stack', hidden: true, dataset: { operationControlsTarget: 'true' } });
   const submit = button(t('generateImage.submit'), { variant: 'primary' });
+  const acknowledgeDraft = button(t('creation.reviewRestored'), { size: 'sm', onClick: () => {
+    draftNeedsReview = false; syncProviderStatus();
+  } });
+  const draftNotice = el('div', { class: 'creation-availability', role: 'status', hidden: true },
+    el('p', { class: 'field-help' }, t('creation.draftNeedsReview')), acknowledgeDraft);
   const modelSelectField = field(t('generateImage.model'), modelSelect);
   const modelInputField = field(t('generateImage.routeModel'), modelInput);
   const sizeSelectField = field(t('generateImage.size'), sizeSelect);
@@ -131,7 +124,6 @@ function buildPage(catalog, customProviders, recentJobs, referenceAssets, provid
 
   const operationControls = createOperationControls({
     target: operationControlsTarget,
-    referenceAssets,
     onOperationChange: (name) => {
       syncOperationSizeVisibility(name);
       syncSubmitLabel();
@@ -148,7 +140,7 @@ function buildPage(catalog, customProviders, recentJobs, referenceAssets, provid
   }
 
   function canSubmitSelection() {
-    if (controls.currentCatalogProviderId()) return Boolean(controls.currentCatalogModel());
+    if (controls.currentCatalogProviderId()) return Boolean(selectedImageRoute(controls.currentCatalogModel(), null, ''));
     if (providerSelect.value) return providerAvailability(controls.currentCustomProvider()).selectable;
     return Boolean(modelInput.value.trim()) || defaultImageRouteReady(catalog);
   }
@@ -163,8 +155,10 @@ function buildPage(catalog, customProviders, recentJobs, referenceAssets, provid
     const showProviderLoadFailure = providerLoadFailed && mode !== 'catalog';
     providerStatus.className = showProviderLoadFailure ? 'error-text' : 'field-help';
     const ready = canSubmitSelection();
+    const chooseAlternative = !ready && mode === 'default' && [...catalogProviders, ...customProviders]
+      .some(provider => providerAvailability(provider).selectable);
     providerStatus.textContent = showProviderLoadFailure ? t(providerHelpKeyForMode(mode, true))
-      : ready ? '' : t('availability.missingConfiguration');
+      : ready ? '' : t(chooseAlternative ? 'generateImage.chooseConfiguredProvider' : 'availability.missingConfiguration');
     const showDirectory = modelDirectory && controls.currentCatalogProviderId() === MODELSCOPE_PROVIDER_ID;
     refreshDirectory.hidden = !showDirectory;
     refreshDirectory.disabled = directoryRefreshing || !providerAvailability(modelScopeProvider).selectable;
@@ -173,7 +167,10 @@ function buildPage(catalog, customProviders, recentJobs, referenceAssets, provid
       providerStatus.textContent = t(modelScopeDirectoryMessage(modelDirectory, ready));
     }
     providerStatus.hidden = !providerStatus.textContent;
-    submit.disabled = submitting || !ready;
+    configureChannel.hidden = ready || chooseAlternative || (showDirectory && providerAvailability(modelScopeProvider).selectable);
+    availability.hidden = providerStatus.hidden && configureChannel.hidden && refreshDirectory.hidden;
+    submit.disabled = submitting || draftNeedsReview || !ready;
+    draftNotice.hidden = !draftNeedsReview;
     syncSubmitLabel();
   }
 
@@ -184,7 +181,7 @@ function buildPage(catalog, customProviders, recentJobs, referenceAssets, provid
     directoryExpiry = setTimeout(() => {
       if (!resources.isActive()) return;
       controls.syncModelOptions();
-      syncModeDependentControls();
+      syncModeDependentControls(); acceptedModel = modelSelect.value;
     }, remaining + 1);
   }
 
@@ -198,12 +195,12 @@ function buildPage(catalog, customProviders, recentJobs, referenceAssets, provid
       const result = await api.post('/admin/provider-configs/modelscope/test', {});
       if (scope.isActive()) modelDirectory = prepareConnectionEvidence(result?.data);
     } catch (error) {
-      if (scope.isActive()) modelDirectory = prepareConnectionEvidence({ status: 'failed' });
+      if (scope.isActive()) modelDirectory = prepareConnectionEvidence({ status: 'failed', errorCode: error?.safe?.code });
     } finally {
       directoryRefreshing = false;
       if (scope.isActive()) {
         controls.syncModelOptions();
-        syncModeDependentControls();
+        syncModeDependentControls(); acceptedModel = modelSelect.value;
         syncDirectoryExpiry();
       }
       scope.close();
@@ -215,50 +212,27 @@ function buildPage(catalog, customProviders, recentJobs, referenceAssets, provid
     syncProviderStatus();
   }
 
-  function applySizeSuggestion(size) {
-    const value = String(size || '').trim();
-    if (!/^[1-9]\d{2,3}x[1-9]\d{2,3}$/i.test(value)) return;
-    const hasPreset = Array.from(sizeSelect.options).some((item) => item.value === value);
-    sizeSelect.value = hasPreset ? value : 'custom';
-    customSizeInput.value = value;
-    controls.syncSizeFields();
-  }
-
-  function applyModelSuggestion(result) {
-    const route = result?.route || {};
-    const modelHint = route.model || result?.model_hint || result?.recommended_model;
-    const providerHint = route.provider || result?.provider;
-    const eligible = filterCatalogModels(catalogModels).filter((item) => providerAvailability(catalogProviders.find((p) => p.id === item.provider_id)).selectable);
-    const model = eligible.find((item) => (
-      (!providerHint || item.provider_id === providerHint) &&
-      modelMatchesHint(item, modelHint)
-    )) || (providerHint ? eligible.find((item) => item.provider_id === providerHint) : null);
-    if (!model) return false;
-    providerSelect.value = catalogProviderValue(model.provider_id);
-    controls.syncModelOptions(true);
-    modelSelect.value = model.id;
-    controls.handleModelChange();
-    syncModeDependentControls();
-    syncDirectoryExpiry();
-    return true;
-  }
-
-  function applyPromptCopilotResult(result) {
-    const appliedModel = applyModelSuggestion(result);
-    applySizeSuggestion(result?.suggested_params?.size || result?.route?.size);
-    return appliedModel;
+  function assistantFormContext() {
+    const catalogModel = controls.currentCatalogProviderId() ? controls.currentCatalogModel() : null;
+    return {
+      selectedModel: selectedImageRoute(catalogModel, controls.currentCustomProvider(), modelInput.value),
+      negativePrompt: operationControls.values().negative_prompt || '',
+      referenceContext: operationControls.referenceContext(),
+      referencesInvalid: operationControls.hasReferenceError(),
+    };
   }
 
   function openImagePromptCopilot() {
-    openPromptCopilot({ promptInput, mediaType: 'image', onApply: applyPromptCopilotResult });
+    openPromptCopilot({ promptInput, mediaType: 'image', getFormContext: assistantFormContext });
   }
 
   function openImageAssistantPlanner() {
-    openAssistantPlanner({ promptInput, mediaType: 'image', currentPage: 'generate-image' });
+    if (operationControls.hasReferenceError()) { toast(t('assistantPlan.fixReference'), 'error'); return; }
+    openAssistantPlanner({ promptInput, mediaType: 'image', currentPage: 'generate-image', getFormContext: assistantFormContext });
   }
 
   async function submitGeneration() {
-    if (submitting || !resources.isActive() || !canSubmitSelection()) return;
+    if (submitting || draftNeedsReview || !resources.isActive() || !canSubmitSelection()) return;
     const built = buildGenerationPayload({
       promptInput,
       sizeSelect,
@@ -290,7 +264,10 @@ function buildPage(catalog, customProviders, recentJobs, referenceAssets, provid
       if (prepared?.markup) built.payload.markup = prepared.markup;
       renderResultLoading(resultPanel);
       const result = await api.post('/admin/jobs/images', built.payload);
-      if (scope.isActive()) renderResultQueued(resultPanel, result, built.prompt);
+      if (scope.isActive()) {
+        renderResultQueued(resultPanel, result, built.prompt, recent.reload);
+        recent.reload();
+      }
     } catch (error) {
       if (scope.isActive()) renderResultError(resultPanel, error);
     } finally {
@@ -298,44 +275,102 @@ function buildPage(catalog, customProviders, recentJobs, referenceAssets, provid
       scope.close();
       submitting = false;
       if (active) {
-        submit.disabled = !canSubmitSelection();
+        submit.disabled = draftNeedsReview || !canSubmitSelection();
         syncSubmitLabel();
       }
     }
   }
 
-  providerSelect.addEventListener('change', () => {
+  function confirmRouteChange(control, previous, changed) {
+    const next = control.value;
+    if (next === previous) return;
+    if (!operationControls.hasReferences()) { changed(); return; }
+    // The existing operation rebuild clears its reference controls. Cancel must
+    // leave BOTH the prior selection and its locally queued inputs intact.
+    control.value = previous;
+    confirmModal({ title: t('assistantPlan.switchTitle'), message: t('assistantPlan.switchClearsReferences'),
+      confirmLabel: t('common.confirm'), cancelLabel: t('common.cancel'),
+      onConfirm: () => {
+        if (!resources.isActive() || control.value !== previous ||
+            !Array.from(control.options).some(option => option.value === next && !option.disabled)) return;
+        control.value = next; changed();
+      } });
+  }
+  let acceptedProvider, acceptedModel;
+  providerSelect.addEventListener('change', () => confirmRouteChange(providerSelect, acceptedProvider, () => {
     controls.syncModelOptions(true);
     syncModeDependentControls();
     syncDirectoryExpiry();
-  });
-  modelSelect.addEventListener('change', () => {
+    acceptedProvider = providerSelect.value; acceptedModel = modelSelect.value;
+  }));
+  modelSelect.addEventListener('change', () => confirmRouteChange(modelSelect, acceptedModel, () => {
     controls.handleModelChange();
     syncModeDependentControls();
-  });
+    acceptedModel = modelSelect.value;
+  }));
   modelInput.addEventListener('input', syncProviderStatus);
   sizeSelect.addEventListener('change', controls.syncSizeFields);
   submit.addEventListener('click', submitGeneration);
   controls.syncModelOptions(true);
   syncModeDependentControls();
+  if (draft) {
+    promptInput.value = draft.prompt;
+    let valid = restoreControl(providerSelect, draft.provider);
+    controls.syncModelOptions(true);
+    if (controls.currentCatalogProviderId()) {
+      valid = restoreControl(modelSelect, draft.model) && valid;
+      if (draft.upstream !== controls.currentCatalogModel()?.provider_model) valid = false;
+      controls.handleModelChange();
+    } else {
+      valid = restoreControl(modelInput, draft.modelInput) && valid;
+      if (controls.currentCustomProvider() && draft.upstream !==
+          (modelInput.value.trim() || controls.currentCustomProvider()?.default_model || '')) valid = false;
+    }
+    syncModeDependentControls();
+    const mode = operationControlsTarget.querySelector('[name="operation_mode"]');
+    if (draft.mode) {
+      const restored = restoreControl(mode, draft.mode);
+      valid = restored && valid;
+      if (restored) mode.dispatchEvent(new Event('change'));
+    }
+    valid = restoreControl(sizeSelect, draft.size) && valid;
+    valid = restoreControl(customSizeInput, draft.customSize) && valid;
+    controls.syncSizeFields();
+    valid = restoreScalars(operationControlsTarget.querySelectorAll('[data-operation-param]'), draft.parameters) && valid;
+    draftNeedsReview = !valid || draft.needsReview;
+    syncProviderStatus();
+  }
+  acceptedProvider = providerSelect.value; acceptedModel = modelSelect.value;
   renderResultEmpty(resultPanel);
   applyAssistantPlanPrefill(promptInput, 'image');
 
+  function saveDraft() {
+    draftStore.save({ prompt: promptInput.value, provider: providerSelect.value,
+      model: controls.currentCatalogProviderId() ? modelSelect.value : undefined,
+      upstream: controls.currentCatalogProviderId() ? controls.currentCatalogModel()?.provider_model :
+        (controls.currentCustomProvider() ? modelInput.value.trim() || controls.currentCustomProvider()?.default_model || '' : undefined),
+      modelInput: modelInput.value, size: sizeSelect.value, customSize: customSizeInput.value,
+      mode: operationControlsTarget.querySelector('[name="operation_mode"]')?.value,
+      parameters: scalarControls(operationControlsTarget.querySelectorAll('[data-operation-param]')),
+      needsReview: draftNeedsReview || operationControls.hasReferences() });
+  }
+
   const resources = bindViewResources(() => isViewActive() && operationControlsTarget.isConnected && resultPanel.isConnected, {
     dispose: () => {
+      saveDraft();
       clearTimeout(directoryExpiry);
       operationControls.dispose();
     },
     suspend: () => {
       clearTimeout(directoryExpiry);
       operationControls.suspend();
-      if (submitting) renderResultEmpty(resultPanel);
+      if (submitting) renderUnconfirmedSubmission(resultPanel);
     },
     resume: () => {
       operationControls.resume();
       if (controls.currentCatalogProviderId() === MODELSCOPE_PROVIDER_ID) {
         controls.syncModelOptions();
-        syncModeDependentControls();
+        syncModeDependentControls(); acceptedModel = modelSelect.value;
         syncDirectoryExpiry();
       } else {
         syncProviderStatus();
@@ -364,8 +399,8 @@ function buildPage(catalog, customProviders, recentJobs, referenceAssets, provid
           ),
           sizeCapabilityWarning,
           operationControlsTarget,
-          providerStatus,
-          refreshDirectory,
+          availability,
+          draftNotice,
           el('div', { class: 'action-row creator-actions' },
             button(t('generateImage.promptCopilotAction'), {
               onClick: openImagePromptCopilot,
@@ -384,7 +419,7 @@ function buildPage(catalog, customProviders, recentJobs, referenceAssets, provid
         ),
       ),
     ),
-    recentImagesPanel(recentJobs),
+    recent.node,
   ];
 }
 
@@ -398,22 +433,16 @@ export async function render() {
     if (!scope.isActive()) return;
     let customProviders = [];
     let providerLoadFailed = false;
-    let referenceAssets = [];
     try {
       customProviders = await loadProviders();
     } catch (_) {
       providerLoadFailed = true;
     }
     if (!scope.isActive()) return;
-    try {
-      referenceAssets = await loadImageReferenceAssets();
-    } catch (_) {
-      referenceAssets = [];
-    }
-    if (!scope.isActive()) return;
-    const recentJobs = await loadRecentImageJobs();
-    if (!scope.isActive()) return;
-    mount(content, buildPage(catalog, customProviders, recentJobs, referenceAssets, providerLoadFailed, scope.isActive));
+    const session = captureSessionScope();
+    const recent = recentImagesPanel(() => scope.isActive() && session());
+    mount(content, buildPage(catalog, customProviders, recent, providerLoadFailed, scope.isActive));
+    recent.reload();
   } catch (error) {
     if (!scope.isActive()) return;
     mount(content,

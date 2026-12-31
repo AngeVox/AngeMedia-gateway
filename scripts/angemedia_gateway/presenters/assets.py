@@ -9,7 +9,10 @@ from ..job_sanitizer import sanitize_error_text
 from ..repositories.generations import get_generation_by_job_id, get_generations_by_job_ids
 from ..repositories.image_layers import layer_asset_group
 from ..repositories.jobs import get_job, get_jobs_by_ids
+from ..video_delivery import COMPLETED_PROVIDER_STATUSES
 from ..security import validate_task_id
+from ..services.generation_assets import generated_asset_url
+from ..services.image_availability import image_catalog_url
 
 
 def controlled_asset_path(value: Any) -> str | None:
@@ -26,13 +29,51 @@ def controlled_asset_path(value: Any) -> str | None:
     return None
 
 
-def safe_asset_summary(asset: dict[str, Any], *, job_rows=None, generation_rows=None) -> dict[str, Any]:
+def safe_asset_summary(asset: dict[str, Any]) -> dict[str, Any]:
+    return project_asset_delivery(_asset_summary(asset), asset)
+
+
+def unavailable_video_work(item: dict[str, Any]) -> bool:
+    return (item.get("media_type") == "video" and item.get("source") == "generated"
+            and not generated_asset_url(item))
+
+
+def no_video_delivery(generation):
+    if generation:
+        generation["result_url"] = None
+        if generation["status"] in COMPLETED_PROVIDER_STATUSES:
+            generation["status"] = "unavailable"
+
+
+def project_asset_delivery(item: dict[str, Any], asset: dict[str, Any]) -> dict[str, Any]:
+    """Preserve the stored record for management, but do not offer a broken work."""
+    if unavailable_video_work(item):
+        item["url_path"] = None
+        item["delivery_status"] = "unavailable"
+        no_video_delivery(item["generation"])
+    else:
+        project_image_delivery(item, asset)
+    return item
+
+
+def project_image_delivery(item: dict[str, Any], asset: dict[str, Any]) -> bool:
+    """Mask unusable local image links and preserve the historical execution fact."""
+    if asset.get("source") != "generated" or asset.get("media_type") != "image" or image_catalog_url(asset):
+        return False
+    item.update(url_path=None, delivery_status="unavailable")
+    if item.get("generation"):
+        item["generation"]["result_url"] = None
+    return True
+
+
+def _asset_summary(asset: dict[str, Any], *, job_rows=None, generation_rows=None) -> dict[str, Any]:
     """Whitelist an asset row and attach safe job/generation summaries."""
     job_id = str(asset.get("job_id") or "").strip() or None
     group = layer_asset_group(asset)
     return {
         "id": sanitize_error_text(asset.get("id"), limit=128),
         "filename": sanitize_error_text(asset.get("filename"), limit=256),
+        **({"display_name": asset["display_name"]} if asset.get("display_name") else {}),
         "url_path": controlled_asset_path(asset.get("url_path")),
         "media_type": sanitize_error_text(asset.get("media_type"), limit=64),
         "source": sanitize_error_text(asset.get("source"), limit=64),
@@ -49,12 +90,12 @@ def safe_asset_summary(asset: dict[str, Any], *, job_rows=None, generation_rows=
     }
 
 
-def safe_asset_summaries(assets: list[dict[str, Any]], *, conn: sqlite3.Connection) -> list[dict[str, Any]]:
+def asset_metadata_summaries(assets: list[dict[str, Any]], *, conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """一页关联信息各读一次，仍逐项经过原安全投影，不把原始行传给客户端。"""
     job_ids = sorted({str(asset['job_id']).strip() for asset in assets if asset.get('job_id')})
     jobs = get_jobs_by_ids(job_ids, conn=conn)
     generations = get_generations_by_job_ids(job_ids, conn=conn)
-    return [safe_asset_summary(asset, job_rows=jobs, generation_rows=generations) for asset in assets]
+    return [_asset_summary(asset, job_rows=jobs, generation_rows=generations) for asset in assets]
 
 
 def safe_job_link(job_id: str | None) -> dict[str, Any] | None:

@@ -1,5 +1,7 @@
 """不可变媒体快照经真实worker流水线执行；供应商和下载由本地夹具代替。"""
 from __future__ import annotations
+from video_fixture_support import MP4
+from image_fixture_support import PNG
 
 from contextlib import closing
 import json
@@ -79,7 +81,7 @@ class PreparedMediaAdmissionTest(RunFixture, unittest.TestCase):
         prepared = self.image_service().prepare(ImageRequest(prompt='蓝色山谷', model='kolors'))
         key = JobSubmissionKey('assistant_action', uuid4().hex)
         admitted = JobAdmissionService().admit(**prepared.arguments(), submission_key=key)
-        output = self.output / 'blue.png'; output.write_bytes(b'\x89PNG\r\n\x1a\nfixture')
+        output = self.output / 'blue.png'; output.write_bytes(PNG)
         calls = []
         async def execute(request, plan):
             calls.append(request.prompt)
@@ -91,7 +93,9 @@ class PreparedMediaAdmissionTest(RunFixture, unittest.TestCase):
         replay = JobAdmissionService().admit(**prepared.arguments(), submission_key=key)
         self.assertEqual(replay.job['id'], admitted.job['id']); self.assertFalse(replay.created)
         self.assertEqual(runtime.handle(self.message(admitted.dispatch))['status'], 'duplicate')
-        self.assertEqual(calls, ['蓝色山谷']); self.assertEqual(len(list_assets(job_id=admitted.job['id'])), 1)
+        self.assertEqual(calls, ['蓝色山谷']); assets = list_assets(job_id=admitted.job['id'])
+        self.assertEqual(len(assets), 1)
+        self.assertEqual((self.output / assets[0]['relative_path']).read_bytes(), PNG)
         self.assertEqual(self.counts(), (1, 1, 1))
 
     def test_video_snapshot_keeps_one_provider_submit_through_poll_import_and_replay(self):
@@ -104,9 +108,9 @@ class PreparedMediaAdmissionTest(RunFixture, unittest.TestCase):
             calls.append('submit'); return VideoSubmitResult('local-fixture-task', 'queued', 1, '2026-10-27T00:00:00+00:00')
         async def poll(task_id, **kwargs):
             calls.append('poll'); return VideoPollResult(task_id, 'completed', 'https://example.invalid/fixture.mp4')
-        async def import_completed(task_id, result):
+        async def import_completed(task_id, result, *, storage_id):
             calls.append('import')
-            output = self.output / 'blue.mp4'; output.write_bytes(b'fixture-video')
+            output = self.output / 'blue.mp4'; output.write_bytes(MP4)
             return VideoAssetImportResult({'task_id': task_id, 'status': 'completed', 'video_url': C.PUBLIC_BASE_URL + '/generated/blue.mp4',
                 'local_path': str(output), 'localized': True}, 1)
         worker = VideoJobWorker(executor=SimpleNamespace(submit=submit, poll=poll), asset_importer=SimpleNamespace(import_completed=import_completed))

@@ -76,6 +76,40 @@ sources[0].emit(snapshot('succeeded',{assets:[asset]}));assert.equal(sources[0].
 assert.equal(walk(target,n=>n.tagName==='img').length,1);tracker.close();
 """)
 
+    def test_image_delivery_and_uncertain_submit_copy_does_not_encourage_resubmit(self):
+        self.run_case(r"""
+const {displayJobErrorHint,displayJobStage,displayJobErrorCategory}=await import('./studio/lib/job-display.js');
+const {mediaProgress,mediaProgressKey}=await import('./studio/lib/assistant-media-presentation.js');
+for(const lang of ['zh-CN','en-US']){
+ setLanguage(lang);
+ for(const [error_code,error_category,expected] of [
+  ['image_submit_ambiguous','ambiguous_submit','uncertain'],
+  ['image_provider_result_unresolved','provider_response','uncertain'],
+  ['image_delivery_failed','image_delivery','save_failed'],
+ ]){
+  const job=snapshot('failed',{error_code,error_category});
+  assert.equal(mediaProgressKey(job),expected);
+  const copy=displayJobErrorHint(job);
+  assert.ok(/扣费|费用|billing|charges/i.test(copy));
+  assert.equal(mediaProgress(job),copy);
+ }
+ assert.ok(!displayJobStage('provider_delivery').includes('jobDisplay.'));
+ assert.ok(!displayJobErrorCategory('image_delivery').includes('jobDisplay.'));
+}
+""")
+
+    def test_legacy_file_without_job_asset_does_not_link_to_an_empty_gallery(self):
+        self.run_case(r"""
+const legacy=snapshot('succeeded',{generation:{result_url:asset.url_path},assets:[]});
+api.get=async()=>({data:legacy});const tracker=start();await flush();
+assert.equal(walk(target,n=>n.tagName==='img').length,1);
+assert.equal(controls(target).some(n=>n.textContent==='View in library'),false);
+assert.ok(target.textContent.includes('no library entry linked to this job'));
+assert.equal(walk(target,n=>n.tagName==='a'&&n.textContent==='Download').length,1);
+api.get=async()=>({data:snapshot('succeeded',{assets:[asset]})});await tracker.refresh();
+assert.equal(controls(target).some(n=>n.textContent==='View in library'),true);tracker.close();
+""")
+
     def test_refresh_error_preserves_last_state_and_explicit_retry_is_available(self):
         self.run_case(r"""
 let calls=0;api.get=async()=>{calls++;throw new Error('private request body');};

@@ -17,6 +17,7 @@ from ..repositories.settings import builtin_provider_enabled
 from ..request_hash_builders import build_video_request_hash_payload
 from ..schemas import VideoRequest
 from ..video_models import is_agnes_video_modern
+from ..providers.catalog.snapshot import catalog_scope, get_snapshot
 from .job_admission import AdmissionResult, JobAdmissionService
 from .queue_smoke import queue_smoke_enabled
 from .request_dedupe import request_hash_fields
@@ -65,6 +66,10 @@ class VideoJobAdmissionService:
 
     def prepare(self, req: QueuedVideoRequest) -> PreparedJobAdmission:
         """只验证并固定入队参数，不触发供应商请求。"""
+        with catalog_scope():
+            return self._prepare_pinned(req, get_snapshot().digest)
+
+    def _prepare_pinned(self, req: QueuedVideoRequest, catalog_digest: str) -> PreparedJobAdmission:
         pollinations = isinstance(req, PollinationsVideoRequest)
         provider = "pollinations" if pollinations else "agnes_video"
         smoke = queue_smoke_enabled()
@@ -92,6 +97,7 @@ class VideoJobAdmissionService:
             "request": request_payload,
         }
         return PreparedJobAdmission.from_arguments(
+            catalog_digest=catalog_digest,
             kind="video",
             stage="video_submit",
             request_hash=request_hash,
@@ -131,6 +137,10 @@ def parse_video_job_payload(value: Any, *, provider: str = "agnes_video") -> tup
         or not isinstance(value.get("request"), dict)
     ):
         raise ValueError("invalid queued video payload")
+    from ..execution_text import ensure_legacy_payload_safe,validate_image_text_fields,validate_configured_input
+    ensure_legacy_payload_safe(value['request'])
+    validate_image_text_fields(value['request'])
+    validate_configured_input(value['request'])
     if provider == "pollinations":
         return PollinationsVideoRequest.model_validate(value["request"]), str(value.get("input_mode") or "text")
     req = VideoRequest(**value["request"])

@@ -134,8 +134,7 @@ class WebStudioRebuildSourceContractTest(unittest.TestCase):
             "summary.recent_failed_jobs",
             "summary.dispatches",
             "summary.maintenance",
-            "api.post('/admin/maintenance/retention/clean'",
-            "doubleConfirmModal",
+            "recordCleanupModal",
             "navigate('#/jobs')",
             "navigate('#/providers')",
             "safeText",
@@ -238,12 +237,17 @@ class WebStudioRebuildSourceContractTest(unittest.TestCase):
 
     def test_jobs_cleanup_uses_formal_endpoint_and_double_confirmation(self) -> None:
         self.assertIn("doubleConfirmModal", self.modal_source)
-        self.assertIn("doubleConfirmModal", self.jobs_source)
-        self.assertIn("doubleConfirmModal", self.dashboard_source)
-        self.assertIn("api.post('/admin/jobs/cleanup'", self.jobs_source)
-        self.assertIn("api.post('/admin/jobs/cleanup'", self.dashboard_source)
-        self.assertIn("jobs.cleanupConfirmText", self.jobs_source)
-        self.assertIn("jobs.cleanupConfirmText", self.dashboard_source)
+        cleanup = (STUDIO_ROOT / 'components' / 'record-cleanup.js').read_text(encoding="utf-8")
+        self.assertIn("recordCleanupModal", self.jobs_source)
+        self.assertIn("recordCleanupModal", self.dashboard_source)
+        self.assertIn("doubleConfirmModal", cleanup)
+        self.assertIn("/admin/jobs/cleanup/preview", cleanup)
+        self.assertIn("/admin/jobs/cleanup/cancel", cleanup)
+        self.assertIn("/admin/jobs/cleanup", cleanup)
+        self.assertIn("/admin/maintenance/retention/preview", cleanup)
+        self.assertIn("jobs.cleanupConfirmText", cleanup)
+        self.assertIn("preview_id: preview.data.preview_id", cleanup)
+        self.assertIn("X-AngeMedia-Action-CSRF", cleanup)
         self.assertNotIn("api.delete(`/admin/jobs", self.jobs_source)
 
     def test_jobs_can_recover_stuck_queued_outbox_without_fake_retry(self) -> None:
@@ -324,8 +328,8 @@ class WebStudioRebuildSourceContractTest(unittest.TestCase):
                 self.assertIn(param, self.jobs_source)
         self.assertIn("api.get(`/admin/jobs/${encodeURIComponent(jobId)}`)", self.jobs_source)
         self.assertIn("job-detail-drawer", self.jobs_source)
-        self.assertIn("jobDetailContent(detail)", self.jobs_source)
-        self.assertIn("jobDetailContent(detail, 'h2')", self.jobs_detail_source)
+        self.assertIn("jobDetailContent(detail, 'h3',", self.jobs_source)
+        self.assertIn("jobDetailContent(detail, 'h2',", self.jobs_detail_source)
         for field in ('job-detail-section', 'input_summary', 'output_summary', 'events', 'attempts', 'assets', 'generation'):
             self.assertIn(field, self.job_detail_content)
         self.assertNotIn("api.get('/jobs?limit=100&offset=0')", self.jobs_source)
@@ -476,7 +480,26 @@ class WebStudioRebuildSourceContractTest(unittest.TestCase):
         self.assertNotIn("privateUrlPolicy", self.providers_source)
 
     def test_light_theme_uses_neutral_background_without_light_glare(self) -> None:
-        self.assertIn("--bg: #f4f6f8", self.theme_source)
+        # The approved modern design deliberately replaced the old light
+        # surface. Classic preserves the previous color family independently.
+        modern = re.search(r'html\[data-theme="light"\]\s*\{(?P<body>[^}]*)\}', self.theme_source)
+        classic = re.search(
+            r'html\[data-layout="classic"\]\[data-theme="light"\]\s*\{(?P<body>[^}]*)\}', self.theme_source,
+        )
+        dark = re.search(r':root\s*\{(?P<body>[^}]*)\}', self.theme_source)
+        classic_dark = re.search(r'html\[data-layout="classic"\]\s*\{(?P<body>[^}]*)\}', self.theme_source)
+        self.assertIsNotNone(classic_dark)
+        self.assertIsNotNone(modern)
+        self.assertIsNotNone(classic)
+        self.assertIsNotNone(dark)
+        self.assertIn("--bg: #e9ecea", modern.group("body"))
+        self.assertIn("--panel: #f2f5f2", modern.group("body"))
+        self.assertIn("--bg: #f4f6f8", classic.group("body"))
+        self.assertIn("--bg: #111213", dark.group("body"))
+        self.assertIn("--panel: #1b1c1d", dark.group("body"))
+        self.assertIn("--ambient: none", dark.group("body"))
+        self.assertNotIn("radial-gradient", dark.group("body"))
+        self.assertNotIn("radial-gradient", modern.group("body"))
         for selector in (
             r'html\[data-theme="light"\] body',
             r'html\[data-theme="light"\] #content',
@@ -486,6 +509,31 @@ class WebStudioRebuildSourceContractTest(unittest.TestCase):
                 match = re.search(selector + r"\s*\{(?P<body>[^}]*)\}", self.theme_source, re.S)
                 self.assertIsNotNone(match)
                 self.assertNotIn("radial-gradient", match.group("body"))
+
+        def rgb_tokens(block):
+            return dict(re.findall(r"--([a-z0-9-]+): (#[0-9a-fA-F]{6});", block))
+
+        def luminance(hex_color):
+            rgb = [int(hex_color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+            srgb = [v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4 for v in rgb]
+            return sum(v * w for v, w in zip(srgb, (.2126, .7152, .0722)))
+
+        def contrast(fg, bg):
+            a, b = sorted([luminance(fg), luminance(bg)])
+            return (b + .05) / (a + .05)
+
+        # Normal-sized headings, descriptions, controls, and secondary
+        # navigation still meet their required contrast, not merely hue.
+        for name, palette in (("modern-dark", rgb_tokens(dark.group("body"))),
+                              ("modern-light", rgb_tokens(modern.group("body"))),
+                              ("classic-dark", rgb_tokens(classic_dark.group("body"))),
+                              ("classic-light", rgb_tokens(classic.group("body")))):
+            for fg, bg in (("text", "panel"), ("heading", "bg"), ("muted", "panel"),
+                           ("soft", "panel"), ("soft", "panel-2"), ("action", "panel-2"), ("nav-group", "top"),
+                           ("on-accent", "accent-solid")):
+                with self.subTest(palette=name, foreground=fg, background=bg):
+                    self.assertGreaterEqual(contrast(palette[fg], palette[bg]), 4.5)
+            self.assertGreaterEqual(contrast(palette["line-strong"], palette["bg-2"]), 3.0)
 
     def test_generate_image_catalog_capability_contract(self) -> None:
         """Generate Image should follow the same minimal catalog-aware pattern as Generate Video."""

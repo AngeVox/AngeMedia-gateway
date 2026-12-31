@@ -13,6 +13,7 @@ from angemedia_gateway.db.connection import db_connect
 from angemedia_gateway.helpers import now_iso
 from angemedia_gateway.media_file_response import MediaFileResponse
 from angemedia_gateway.repositories.gateway_keys import create_gateway_api_key
+from angemedia_gateway.repositories.generations import record_generation
 from angemedia_gateway.security import admin_session_context, hash_password, hash_token
 from angemedia_gateway.services.studio_assets import studio_assets
 
@@ -170,15 +171,41 @@ class AdminSessionContextTest(unittest.TestCase):
             self.assertEqual(self.client.get('/v1/admin/media/generated/shortcut.mp4', params=query).status_code, 404)
             context = {'X-Studio-Session-Context': query['studio_session_context'],
                        'X-Studio-Revision': query['studio_revision']}
-            with patch('angemedia_gateway.routes.storage.delete_generation_records_for_file', return_value=1) as records:
-                response = self.client.delete('/v1/generated-files/shortcut.mp4', headers=context)
-                self.assertEqual(response.status_code, 400)
-                records.assert_not_called()
-                self.assertTrue(real.exists())
-                response = self.client.delete('/v1/generated-files/original.mp4', headers=context)
-                self.assertEqual(response.status_code, 200)
-                records.assert_called_once()
-                self.assertFalse(real.exists())
+            # The single-file endpoint deletes only unreferenced regular files.
+            # Use actual DB records and disk contents rather than mocking the
+            # removed implicit history-delete operation.
+            protected = output / 'retained.mp4'
+            protected.write_bytes(b'fixture retained media')
+            record_id = record_generation(
+                'video', 'history fixture', None, None, 'completed',
+                {'video_url': '/generated/retained.mp4', 'local_path': str(protected)},
+            )
+            def history_snapshot():
+                with closing(db_connect()) as conn:
+                    return [dict(row) for row in conn.execute('SELECT * FROM generations ORDER BY id')]
+            before = history_snapshot()
+            self.assertIn(record_id, [row['id'] for row in before])
+
+            response = self.client.delete('/v1/generated-files/shortcut.mp4', headers=context)
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assertEqual(response.json()['detail']['code'], 'generated_file_protected')
+            self.assertTrue((output / 'shortcut.mp4').is_symlink())
+            self.assertEqual(real.read_bytes(), b'fixture media')
+            self.assertEqual(history_snapshot(), before)
+
+            response = self.client.delete('/v1/generated-files/retained.mp4', headers=context)
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assertEqual(response.json()['detail']['code'], 'generated_file_protected')
+            self.assertEqual(protected.read_bytes(), b'fixture retained media')
+            self.assertEqual(history_snapshot(), before)
+
+            response = self.client.delete('/v1/generated-files/original.mp4', headers=context)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json(), {'ok': True, 'file_status': 'deleted', 'deleted_records': 0})
+            self.assertFalse(real.exists())
+            self.assertTrue((output / 'shortcut.mp4').is_symlink())
+            self.assertEqual(protected.read_bytes(), b'fixture retained media')
+            self.assertEqual(history_snapshot(), before)
 
     def test_openapi_media_operations_have_stable_names_and_response_shapes(self):
         paths = app.openapi()['paths']

@@ -1,132 +1,30 @@
-# 提示词增强规范
+# 提示词增强 / Prompt drafting
 
-> 目标：让 Agent 先把用户自然语言整理成高质量媒体提示词，再调用网关。不是简单复述，而是“补全 + 结构化 + 不改核心意图”。
+先确认用户想做什么，不要把短稿机械扩写成统一的电影感风格。清楚、可编辑的工作提示词比形容词数量重要。详细描述只在必要时翻译、理顺语序；短稿可补充与用途直接相关的视觉选择，保留用户明确的范围、关系、文字和禁忌。英文是工作稿常用语言，不需要牺牲完整原意来翻译。未配置语言模型或模型不可用时，本地建议可能只保留原文，不自动加入构图、光线、镜头和负面条件。
 
-## 一、增强总原则
+## 图片 / Images
 
-1. **保留原意**：不要擅改用户的主体、风格、用途。
-2. **补齐缺口**：用户没说但对画面质量明显重要的细节，可以合理补全。
-3. **负面限制不能丢**：例如“不要文字”“不要水印”“不要人物”。
-4. **已很完整时只轻润色**：不要过度扩写。
-5. **有图时先判断图片角色**：首帧、末帧、参考图、主体图，要先标注角色再组织请求。
+把主体、关键关系和用途写成画面上的具体位置。比如用户只说“社区市集海报”，一个可用的处理是：竖版、下部集中展示摊位图形、上部留一块干净区域给标题。若用户指定横版或明确要无字图，就不要替换。要精确图文，可先生成底图再排字；若用户要求画出标题，应保留标题原语言及布局，并提示成品校字。
 
----
+Start with the subject, its relationships to other elements, and a visible arrangement that serves the use. A community-market poster could group stall illustrations near the bottom and leave a clear heading area above. Respect an explicitly different crop. Keep exact artwork copy in its original language; separate background creation from exact typesetting when needed.
 
-## 二、扩写强度判断
+## 局部修改与系列 / Edits and sets
 
-### 1）强扩写
+将“保留、修改、删除”分开。例如：只把桌面换成蓝布，保持杯子形状、标签文字和拍摄角度；不要把用户要求替换的旧标题继续印在画面上。多张系列图可使用同一张角色参考图和简短设定卡（发型、轮廓、服装标记等），再分别写本次变化；参考图有助减少漂移，不锁定身份或保证像素不变。
 
-适用：只有一句话、很模糊。
+Keep, change and remove are different instructions. A new headline replaces the old one unless both were requested. For an edit, state the target region and preserve the rest. For a series, reuse the same reference and identity details when supported, changing only the features desired for each version. For exact logos or labels, composite the unchanged original pixels with the new background using an image editor.
 
-例子：
+## 视频 / Video
 
-> “画一张现实风格的美女。”
+先写起点、主体的变化和结束状态，再描述必要的镜头。用户要求固定机位或跳切时照做，不自动加推拉镜头。描述时长和节奏不等同于参数；选择型号后核对实际支持的时长和画幅。若要求多个场景，分别写镜头内容，以便单独生成、剪接。
 
-应补全：
+Describe a starting view, the desired change over time and the ending state. Respect a locked shot, stillness or requested cuts. For several locations, describe each shot separately instead of inventing transitions. Choose supported duration and aspect ratio on the actual generation form.
 
-- 主体年龄段 / 服装 / 姿态
-- 场景
-- 光线
-- 镜头焦段 / 构图
-- 材质与皮肤质感
-- 画质要求
-- 负面限制
+## 素材与工作台 / References and Studio
 
-### 2）中等扩写
+- `first_frame` / `last_frame` 是起止帧；普通外观参考并不指定开始或结束。
+- `subject`（生成表单中的主体图）、普通参考、蒙版和标注分别按当前型号所提供的角色使用，不随意交换。仅选中的素材数量不能说明助手看过画面。
+- 先选支持该操作的型号，再按实际目录和表单确认画幅、素材组合及数量。未知能力就不给具体参数保证。
+- “提示词助手”和“智能规划”给出可核对的草稿，应用只替换主提示词，不改变独立负向词、选型或素材，也不会生成。中文预览仅帮助核对，应以实际应用的工作稿为准。原稿可靠且细致时，保留它也是正当选择。
 
-适用：用户已经说了主体和风格，但缺镜头和细节。
-
-### 3）轻度润色
-
-适用：用户给了非常长的完整提示词。
-
-这时只做：
-
-- 语序整理
-- 去重
-- 补一点清晰度词
-- 保留原始重点
-
----
-
-## 三、图片提示词组织模板
-
-```text
-[风格]，[主体]，[动作/姿态]，[场景环境]，[光影氛围]，[镜头/构图]，[材质/细节]，[用途/比例/清晰度要求]。
-不要：[负面限制]
-```
-
-### 示例
-
-用户：
-
-> 帮我画一张现实风格的美女。
-
-增强后示例：
-
-> 写实电影感人像摄影，一位年轻成年女性模特，五官精致，长发，穿简洁高级的白色连衣裙，站在雨后城市街头，背景有柔和霓虹灯和浅景深散景，侧逆光勾勒轮廓，皮肤质感自然细腻，85mm 镜头感，半身构图，高级商业摄影风格，画面干净有层次。不要：水印、文字、畸形手指、塑料感皮肤。
-
----
-
-## 四、视频提示词组织模板
-
-视频建议最终整理成更适合生成模型理解的描述，通常可转成**英文镜头语言**，但不要改变用户核心要求。
-
-```text
-Subject + action + environment + lighting + camera movement + visual style + motion constraints + duration mood.
-```
-
-### 视频增强示例
-
-用户：
-
-> 做一个女孩回头的视频。
-
-增强后可整理为：
-
-> A cinematic shot of a young adult woman slowly turning her head back toward the camera, standing on a neon-lit rainy street at night. Soft rim lighting, realistic skin texture, gentle wind moving her hair, shallow depth of field, subtle camera push-in, smooth natural motion, filmic mood.
-
----
-
-## 五、中文 → 英文镜头描述的建议
-
-视频模型通常对英文镜头描述更稳。Agent 可以按下面做转换：
-
-1. 先提取中文意图：主体、动作、场景、氛围、镜头；
-2. 再转换成简洁的英文镜头描述；
-3. 转换时必须保留用户原本的情感色彩和氛围词，例如 romantic / tender / dreamy / lonely / warm，不要只剩技术镜头参数；
-4. 不要写太散；尽量一段话说完整；
-5. 保留动作节奏词：slowly / smoothly / gently / subtle；
-6. 保留镜头词：close-up / medium shot / wide shot / push-in / tracking shot。
-
----
-
-## 六、图片角色映射（非常重要）
-
-当用户上传一张或多张图片时，Agent 先判断它们的角色：
-
-| 角色 | 说明 | 常见用途 |
-|---|---|---|
-| `first_frame` | 视频起始帧 | 图生视频 |
-| `last_frame` | 视频结束帧 | 首尾帧过渡 |
-| `reference` | 风格/人物/场景参考 | 参考约束 |
-| `subject` | 主体图 | 图生图、局部编辑 |
-| `mask` | 蒙版图 | 局部重绘 |
-
-### 角色映射规则
-
-- 只有 1 张图且用户想做视频 → 默认 `first_frame`
-- 2 张图且用户想“从 A 变成 B” → `first_frame` + `last_frame`
-- 多张图但只是“参考这个风格” → 都是 `reference`
-- 图生图改图 → 主图是 `subject`
-- 局部重绘 → 需要 `subject` + `mask`
-
----
-
-## 七、不要做的事
-
-- 不要机械把所有形容词都堆进 prompt
-- 不要把用户没有说过的核心主体改掉
-- 不要把带文字海报写成没有文字的图片
-- 不要忽略上传图片的角色
-- 不要明知用户提示词已经很完整，还继续无脑扩写一大段
+A first or last frame sets an intended endpoint; an appearance reference does not. Source images, masks and markups have distinct roles. The planner receives role/count metadata, not the selected image contents. Applying a draft replaces only the main prompt; inspect the actual working text and the generation form before submitting. A model suggestion is not an access, cost or quality guarantee.

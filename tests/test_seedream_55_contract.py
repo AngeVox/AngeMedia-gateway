@@ -95,7 +95,7 @@ class Seedream55ContractTest(ActionWorkerFixture, unittest.TestCase):
         self.assertEqual(resolve_chain("seedream-5-5"), [])
 
     def test_both_operations_share_documented_size_and_reference_bounds(self):
-        for size in ("1K", "1.5K", "2K", "960x960", "2880x1440", "3840x240"):
+        for size in ("1K", "1.5K", "2K", "960x960", "2880x1440", "3840x240", "2880x2880", "3840x2160"):
             with self.subTest(size=size):
                 self.assertEqual(build_bytedance_image_payload(self.request(size=size), TARGET)["size"], size)
         references = [f"https://cdn.example.test/{index}.png" for index in range(11)]
@@ -105,7 +105,7 @@ class Seedream55ContractTest(ActionWorkerFixture, unittest.TestCase):
         self.assertEqual(payload["image"], references[:10])
         self.assertEqual(payload["background"], "transparent")
         self.assertNotIn("output_format", payload)
-        for values in ({"reference_images": references}, {"size": "4096x4096"}, {"size": "auto"}, {"size": "8192x128"}):
+        for values in ({"reference_images": references}, {"size": "4096x4096"}, {"size": "2881x2880"}, {"size": "auto"}, {"size": "8192x128"}):
             with self.subTest(values=values), self.assertRaises(CatalogOperationValidationError):
                 build_bytedance_image_payload(self.request(**values), TARGET)
 

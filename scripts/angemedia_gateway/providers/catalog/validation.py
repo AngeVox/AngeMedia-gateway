@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 
 from ...reference_images import is_safe_image_data_url
 from ...security import validate_provider_reference_url
-from .loader import load_provider_catalog
+from .snapshot import get_catalog
 from .schema import ModelCatalogEntry, OperationParamSpec, OperationRefSpec, ProviderCatalog, SizeSpec
 
 
@@ -30,6 +30,14 @@ class CatalogOperationValidationError(ValueError):
     """Raised when a request violates catalog operation capability bounds."""
 
 
+class CatalogFieldValidationError(CatalogOperationValidationError):
+    """An operation/field violation described by catalog tokens, never request values."""
+
+    def __init__(self, model, operation, field, reason, message):
+        self.detail = {"model_id": model.id, "operation": operation, "field": field, "reason": reason}
+        super().__init__(message)
+
+
 def validate_image_operation_request(
     req: Any,
     targets: Iterable[Any],
@@ -43,7 +51,7 @@ def validate_image_operation_request(
 
     _validate_animation_options(req)
     _validate_svg_options(req)
-    loaded_catalog = catalog or load_provider_catalog()
+    loaded_catalog = catalog or get_catalog()
     extra_body = _request_value(req, "extra_body")
     if isinstance(extra_body, Mapping) and "markup" in extra_body:
         raise CatalogOperationValidationError("markup must be provided as a dedicated field")
@@ -173,12 +181,12 @@ def image_operation_for_request(req: Any, model: ModelCatalogEntry) -> str:
 
     if requested == "generate":
         if not _operation_supported(model, "text_to_image") and model.operations:
-            raise CatalogOperationValidationError(f"{model.id} does not support text-to-image generation")
+            raise CatalogFieldValidationError(model, "text_to_image", "operation", "unsupported", f"{model.id} does not support text-to-image generation")
         return "text_to_image"
     if requested == "edit":
         if _operation_supported(model, "image_edit"):
             return "image_edit"
-        raise CatalogOperationValidationError(f"{model.id} does not support image editing")
+        raise CatalogFieldValidationError(model, "image_edit", "operation", "unsupported", f"{model.id} does not support image editing")
     if requested != "auto":
         raise CatalogOperationValidationError(f"{model.id} has unsupported image operation")
 
@@ -202,9 +210,10 @@ def validate_operation_params(req: Any, model: ModelCatalogEntry, operation_name
     operation = model.operations.get(operation_name)
     if operation is None or not operation.supported:
         return
-    for param_name in IMAGE_OPERATION_PARAM_NAMES - operation.params.keys():
+    for param_name in sorted(IMAGE_OPERATION_PARAM_NAMES - operation.params.keys()):
         if _has_request_value(req, param_name):
-            raise CatalogOperationValidationError(f"{model.id}.{operation_name}.{param_name} is not supported")
+            raise CatalogFieldValidationError(model, operation_name, param_name, "unsupported",
+                                              f"{model.id}.{operation_name}.{param_name} is not supported")
     aspect_ratio_spec = operation.params.get("aspect_ratio")
     if (
         aspect_ratio_spec is not None
@@ -219,11 +228,13 @@ def validate_operation_params(req: Any, model: ModelCatalogEntry, operation_name
         value = _request_value(req, param_name)
         if value is None:
             if spec.required:
-                raise CatalogOperationValidationError(
-                    f"{model.id}.{operation_name}.{param_name} is required"
-                )
+                raise CatalogFieldValidationError(model, operation_name, param_name, "required",
+                                                  f"{model.id}.{operation_name}.{param_name} is required")
             continue
-        _validate_operation_value(model, operation_name, param_name, spec, value)
+        try:
+            _validate_operation_value(model, operation_name, param_name, spec, value)
+        except CatalogOperationValidationError as exc:
+            raise CatalogFieldValidationError(model, operation_name, param_name, "invalid_value", str(exc)) from exc
     # 输出选项只在目录声明支持时联动，不能将官方站能力套用到未知兼容型号。
     output_format = _request_value(req, "output_format")
     format_spec = operation.params.get("output_format")
@@ -244,9 +255,10 @@ def validate_operation_refs(req: Any, model: ModelCatalogEntry, operation_name: 
         for field in ((ref.provider_field,) + ref.roles)
         if field
     }
-    for field in IMAGE_REFERENCE_REQUEST_FIELDS - supported_fields:
+    for field in sorted(IMAGE_REFERENCE_REQUEST_FIELDS - supported_fields):
         if _has_request_value(req, field):
-            raise CatalogOperationValidationError(f"{model.id}.{operation_name}.{field} is not supported")
+            raise CatalogFieldValidationError(model, operation_name, field, "unsupported",
+                                              f"{model.id}.{operation_name}.{field} is not supported")
     for ref in operation.refs:
         values = _operation_ref_values(req, ref)
         if ref.required and not values:

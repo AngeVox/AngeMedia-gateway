@@ -1,5 +1,6 @@
 """Queued image admission and worker stage contracts."""
 from __future__ import annotations
+from image_fixture_support import PNG
 
 import json
 import shutil
@@ -263,7 +264,7 @@ class ImageJobQueueTest(unittest.TestCase):
         from angemedia_gateway.services.worker_runtime import WorkerRuntime
 
         generated = self._config.OUTPUT_DIR / "queued-cat.png"
-        generated.write_bytes(b"\x89PNG\r\n\x1a\nworker")
+        generated.write_bytes(PNG)
         provider_result = {
             "data": [{
                 "url": "http://testserver/generated/queued-cat.png",
@@ -288,7 +289,8 @@ class ImageJobQueueTest(unittest.TestCase):
         self.assertEqual([(item["attempt_number"], item["status"]) for item in attempts], [(1, "succeeded")])
         assets = list_assets(job_id=job["id"])
         self.assertEqual(len(assets), 1)
-        self.assertEqual(assets[0]["url_path"], "/generated/queued-cat.png")
+        self.assertTrue(assets[0]["url_path"].startswith("/generated/image-job-"))
+        self.assertEqual((self._config.OUTPUT_DIR / assets[0]["relative_path"]).read_bytes(), PNG)
         with sqlite3.connect(str(self._config.DB_FILE)) as conn:
             generation_count = conn.execute(
                 "SELECT COUNT(*) FROM generations WHERE job_id=?", (job["id"],)
@@ -333,7 +335,7 @@ class ImageJobQueueTest(unittest.TestCase):
         from angemedia_gateway.services.worker_runtime import WorkerRuntime
 
         generated = self._config.OUTPUT_DIR / "atomic-failure.png"
-        generated.write_bytes(b"\x89PNG\r\n\x1a\nworker")
+        generated.write_bytes(PNG)
         result = {"data": [{
             "url": "http://testserver/generated/atomic-failure.png",
             "local_path": str(generated),
@@ -490,7 +492,7 @@ class ImageJobQueueTest(unittest.TestCase):
         from angemedia_gateway.services.worker_runtime import WorkerRuntime
 
         generated = self._config.OUTPUT_DIR / "partial-existing.png"
-        generated.write_bytes(b"\x89PNG\r\n\x1a\nworker")
+        generated.write_bytes(PNG)
         result = {"data": [{
             "url": "http://testserver/generated/partial-existing.png",
             "local_path": str(generated),
@@ -610,6 +612,94 @@ class ImageJobAdminApiTest(unittest.TestCase):
         else:
             os.environ["ADMIN_DEFAULT_PASSWORD"] = old_password
         shutil.rmtree(self._tmp_dir, ignore_errors=True)
+
+    def test_studio_reference_selection_reaches_worker_in_order_without_remote_queue_fallback(self):
+        import base64
+        from contextlib import asynccontextmanager
+        from unittest.mock import patch
+        import httpx
+        from angemedia_gateway.providers.catalog.api import catalog_api_response
+        from angemedia_gateway.providers.catalog.loader import load_provider_catalog
+        from angemedia_gateway.providers.image.agnes import AgnesImageProvider
+        from angemedia_gateway.repositories.assets import list_assets
+        from angemedia_gateway.repositories.provider_runtime_config import update_provider_runtime_config
+        from angemedia_gateway.services.image_execution import ImageExecutionService
+        from angemedia_gateway.services.image_job_worker import ImageJobWorker
+        from angemedia_gateway.services.job_stage_registry import JobStageRegistry
+        from angemedia_gateway.services.worker_runtime import WorkerRuntime
+        from test_reference_upload_batches import PREAMBLE
+        from test_siliconflow_qwen_image_contract import PNG
+        from test_web_studio_generate_image_operation_controls import run_studio_module_script
+
+        login = self.client.post("/v1/admin/login", json={"username": "admin", "password": "admin123456"})
+        self.assertEqual(login.status_code, 200, login.text)
+        # The second image has a different byte stream (an ancillary trailing byte is ignored by PNG readers).
+        binaries = [PNG, PNG + b"2"]
+        upload = self.client.post("/v1/uploads", files=[
+            ("files", (f"ref{i}.png", content, "image/png")) for i, content in enumerate(binaries)
+        ])
+        self.assertEqual(upload.status_code, 200, upload.text)
+        paths = ["/uploads/" + item["filename"] for item in upload.json()["data"]]
+        model = next(item for item in catalog_api_response(load_provider_catalog())["models"] if item["id"] == "agnes-2-5")
+        form_payload = run_studio_module_script(PREAMBLE + """
+          const {model, paths}=JSON.parse(fs.readFileSync(0, 'utf8'));
+          const {createOperationControls}=await import('./studio/features/generate-image/operation-controls.js');
+          const {buildGenerationPayload}=await import('./studio/features/generate-image/payload.js');
+          const target=new FakeElement('div');
+          const refs=paths.map((value,i)=>({id:String(i), value, label:'Ref '+i}));
+          const c=createOperationControls({target, referenceAssets:refs});
+          c.sync(model);
+          const picker=walk(target,n=>n.dataset?.operationRefAssets==='reference_images');
+          picker.selectedOptions=refs.map(({value})=>({value}));
+          assert.equal(await c.prepare(), null);
+          const built=buildGenerationPayload({
+            promptInput:{value:'two references'}, sizeSelect:{value:'2K'}, customSizeInput:{value:''},
+            providerSelect:{value:'agnes_image'},modelInput:{value:''},operationValues:c.values(),
+            currentCatalogProviderId:()=>model.provider_id,currentCatalogModel:()=>model,currentCustomProvider:()=>null,
+          });
+          console.log(JSON.stringify(built.payload));
+        """, {"model": model, "paths": paths})
+        self.assertEqual(form_payload["reference_images"], paths)
+        update_provider_runtime_config("agnes_image", enabled=True, api_key="fixture-only")
+        calls = []
+        def capture(request):
+            calls.append(json.loads(request.content))
+            return httpx.Response(200, json={"data": [{"b64_json": base64.b64encode(PNG).decode()}]})
+        @asynccontextmanager
+        async def mock_client(**_):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(capture)) as client:
+                yield client
+        with patch("angemedia_gateway.providers.image.agnes.provider_client", mock_client):
+            for refs in ([paths[0], "https://example.org/other.png"], [paths[0], "/uploads/missing.png"]):
+                reply = self.client.post("/v1/admin/jobs/images", json={**form_payload, "reference_images": refs})
+                self.assertEqual(reply.status_code, 400)
+                self.assertEqual(reply.json()["detail"]["code"], "image_reference_unavailable")
+                self.assertEqual(calls, [])
+            with sqlite3.connect(self._config.DB_FILE) as db:
+                self.assertEqual(db.execute("select count(*) from jobs").fetchone()[0], 0)
+                self.assertEqual(db.execute("select count(*) from job_dispatches").fetchone()[0], 0)
+            reply = self.client.post("/v1/admin/jobs/images", json=form_payload)
+            self.assertEqual(reply.status_code, 202, reply.text)
+            job = reply.json()
+            worker = ImageJobWorker(executor=ImageExecutionService(providers={"agnes_image": AgnesImageProvider()}))
+            runtime = WorkerRuntime(registry=JobStageRegistry({"image_generate": worker.handle}), runtime_refresher=lambda: None)
+            message = {"job_id": job["job_id"], "stage": "image_generate", "attempt": 1,
+                       "dispatch_id": job["dispatch_id"], "trace_id": job["dispatch_id"]}
+            self.assertEqual(runtime.handle(message)["status"], "succeeded")
+            self.assertEqual(runtime.handle(message)["status"], "duplicate")
+            self.assertEqual(len(calls), 1)
+            # The direct (non-queued) endpoint may pass a permitted public reference to Agnes.
+            public_ref = "https://93.184.216.34/public.png"
+            direct = self.client.post("/v1/images/generations", json={**form_payload, "reference_images": [public_ref]})
+            self.assertEqual(direct.status_code, 200, direct.text)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["extra_body"]["image"], [public_ref])
+        self.assertEqual(calls[0]["model"], "agnes-image-2.5-flash")
+        refs = calls[0]["extra_body"]["image"]
+        self.assertEqual([base64.b64decode(ref.split(",", 1)[1]) for ref in refs], binaries)
+        assets = list_assets(job_id=job["job_id"])
+        self.assertEqual(len(assets), 1)
+        self.assertTrue(assets[0]["url_path"].startswith("/generated/"))
 
     def test_admin_session_can_submit_but_gateway_key_cannot(self) -> None:
         from unittest.mock import Mock, patch

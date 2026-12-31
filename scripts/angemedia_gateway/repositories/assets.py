@@ -1,17 +1,21 @@
 """Assets 相关 DB helper。"""
 from __future__ import annotations
 
+import ntpath
 import sqlite3
+import unicodedata
 from contextlib import closing
 from typing import Any
 
 from fastapi import HTTPException
 
 from .. import config as C
-from ..db.connection import db_connect
+from ..db.connection import db_connect, db_transaction
 from ..helpers import now_iso, safe_unlink_under
 from ..job_sanitizer import sanitize_error_text
 from ..layer_paths import is_layer_relative_path
+from .uploads import delete_upload_media
+from .output_references import active_output_jobs, output_references
 
 
 def save_asset(
@@ -35,12 +39,12 @@ def save_asset(
 
     job_id 冲突处理：
     - 新 job_id 为 None → 不覆盖已有 job_id
-    - 已有 job_id 为 NULL 且新 job_id 非空 → 补写新 job_id
+    - 图片可为旧记录补写 job_id；视频路径冲突仅允许已知的同一任务更新
     - 已有 job_id 非空 → 不覆盖已有 job_id
     """
     now = now_iso()
     def write(connection: sqlite3.Connection) -> None:
-        connection.execute(
+        written = connection.execute(
                 """
                 INSERT INTO assets(
                     id, filename, storage_area, relative_path, url_path,
@@ -58,6 +62,9 @@ def save_asset(
                     provider=excluded.provider,
                     duration_ms=excluded.duration_ms,
                     job_id=CASE WHEN assets.job_id IS NULL AND excluded.job_id IS NOT NULL THEN excluded.job_id ELSE assets.job_id END
+                WHERE (assets.media_type != 'video' AND excluded.media_type != 'video'
+                       AND (excluded.relative_path NOT GLOB 'image-job-*' OR assets.job_id IS excluded.job_id))
+                      OR assets.job_id IS excluded.job_id
                 """,
                 (
                     id, filename, storage_area, relative_path, url_path,
@@ -66,6 +73,9 @@ def save_asset(
                     duration_ms, now, job_id,
                 ),
         )
+
+        if not written.rowcount:
+            raise ValueError("Generated asset belongs to another job")
 
     try:
         if conn is not None:
@@ -77,16 +87,41 @@ def save_asset(
         raise HTTPException(status_code=400, detail="资产记录写入失败") from exc
 
 
+# Storage keys remain the identity. A historical upload record supplies only a
+# display label; missing or ambiguous metadata must not hide or multiply an asset.
+_ASSET_CATALOG = """FROM (
+    SELECT a.*, CASE WHEN a.storage_area='upload' AND a.source='upload' THEN (
+        SELECT upload_label(MIN(u.original_filename)) FROM uploads AS u
+        WHERE u.filename=a.relative_path HAVING COUNT(*)=1
+    ) END AS display_name FROM assets AS a
+)"""
+
+
+def _upload_label(value: str | None) -> str | None:
+    if not isinstance(value, str) or "://" in value:
+        return None
+    # Some old clients sent a full Windows or Unix path. Filter and return only
+    # its final component, never use the label to resolve a file or build a URL.
+    name = ntpath.basename(value)
+    name = "".join(c for c in name if unicodedata.category(c) not in {"Cc", "Cf"}).strip()
+    return sanitize_error_text(name, limit=255) if name and name not in {".", ".."} else None
+
+
+def _read_catalog(conn, projection, suffix="", params=()):
+    conn.create_function("upload_label", 1, _upload_label, deterministic=True)
+    # SQLite lower() folds ASCII only; a copied non-ASCII title must still be findable.
+    conn.create_function("asset_label_fold", 1, lambda s: s.casefold() if s else s, deterministic=True)
+    return conn.execute(f"SELECT {projection} {_ASSET_CATALOG}{suffix}", params).fetchall()
+
+
 def get_asset(asset_id: str) -> dict[str, Any] | None:
     """按 ID 查询单条资产，不存在时返回 None。"""
     with closing(db_connect()) as conn:
-        row = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
-    if row is None:
-        return None
-    return dict(row)
+        rows = _read_catalog(conn, "*", " WHERE id = ?", (asset_id,))
+    return dict(rows[0]) if rows else None
 
 
-def _asset_where(*, media_type=None, source=None, job_id=None):
+def _asset_where(*, media_type=None, source=None, job_id=None, query=None):
     """列表、计数和统计共用参数化条件；空字符串不暗中放宽成全库。"""
     if media_type is not None and media_type not in {'image', 'video'}:
         raise ValueError('媒体类型无效')
@@ -97,64 +132,96 @@ def _asset_where(*, media_type=None, source=None, job_id=None):
         if value is not None:
             clauses.append(name + ' = ?')
             params.append(value)
+    if query and query.strip():
+        # Literal substring search: wildcard characters in a pasted filename remain literal.
+        term = query.strip().lower()
+        clauses.append("(instr(lower(filename), ?) OR instr(lower(id), ?) OR instr(lower(substr(prompt,1,600)), ?) "
+                       "OR instr(asset_label_fold(display_name), ?))")
+        params.extend((term, term, term, query.strip().casefold()))
     return (' WHERE ' + ' AND '.join(clauses) if clauses else ''), params
 
 
 def list_assets(limit: int = 100, offset: int = 0, job_id: str | None = None,
-                *, media_type: str | None = None, source: str | None = None,
+                *, media_type: str | None = None, source: str | None = None, query: str | None = None,
                 conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
     """按稳定的时间和编号顺序分页；保留原默认参数及事务内读取能力。"""
     limit = max(1, min(limit, 500))
     offset = max(0, offset)
-    where, params = _asset_where(media_type=media_type, source=source, job_id=job_id)
-    sql = "SELECT * FROM assets" + where + " ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?"
+    where, params = _asset_where(media_type=media_type, source=source, job_id=job_id, query=query)
+    suffix = where + " ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?"
     params.extend([limit, offset])
     if conn is not None:
-        rows = conn.execute(sql, params).fetchall()
+        rows = _read_catalog(conn, "*", suffix, params)
     else:
         with closing(db_connect()) as connection:
-            rows = connection.execute(sql, params).fetchall()
+            rows = _read_catalog(connection, "*", suffix, params)
     return [dict(row) for row in rows]
 
 
-def count_assets(*, media_type: str | None = None, source: str | None = None, job_id: str | None = None) -> int:
+def count_assets(*, media_type: str | None = None, source: str | None = None, job_id: str | None = None,
+                 query: str | None = None) -> int:
     """原统计入口沿用同一过滤条件，避免列表和计数解释不同。"""
-    where, params = _asset_where(media_type=media_type, source=source, job_id=job_id)
+    where, params = _asset_where(media_type=media_type, source=source, job_id=job_id, query=query)
     with closing(db_connect()) as conn:
-        row = conn.execute(f"SELECT COUNT(*) AS total FROM assets{where}", params).fetchone()
-    return int(row["total"] if row is not None else 0)
+        row, = _read_catalog(conn, "COUNT(*) AS total", where, params)
+    return int(row["total"])
 
 
-def summarize_assets(*, conn: sqlite3.Connection, media_type=None, source=None, job_id=None) -> dict[str, int]:
+def summarize_assets(*, conn: sqlite3.Connection, media_type=None, source=None, job_id=None, query=None) -> dict[str, int]:
     """在调用方的同一快照聚合完整匹配范围，不依赖当前页样本。"""
-    where, params = _asset_where(media_type=media_type, source=source, job_id=job_id)
-    row = conn.execute("SELECT COUNT(*) AS total, "
-        "COALESCE(SUM(media_type='image'),0) AS image, COALESCE(SUM(media_type='video'),0) AS video, "
-        "COALESCE(SUM(size),0) AS size_bytes FROM assets" + where, params).fetchone()
+    where, params = _asset_where(media_type=media_type, source=source, job_id=job_id, query=query)
+    row, = _read_catalog(
+        conn, "COUNT(*) AS total, COALESCE(SUM(media_type='image'),0) AS image, "
+        "COALESCE(SUM(media_type='video'),0) AS video, COALESCE(SUM(size),0) AS size_bytes",
+        where, params,
+    )
     return {key: int(row[key]) for key in ('total', 'image', 'video', 'size_bytes')}
 
 
 def delete_asset(asset_id: str) -> bool:
-    """删除资产记录及其关联文件，返回 True 表示记录存在。
+    """Compatibility wrapper for callers that only need to know whether a record was removed."""
+    return delete_asset_with_result(asset_id) is not None
 
-    顺序：查询 → 安全删除文件 → 删除 DB 记录。
-    safe_unlink_under 抛异常时 DB 记录不被删除。
-    """
-    with closing(db_connect()) as conn:
-        row = conn.execute(
-            "SELECT storage_area, relative_path FROM assets WHERE id = ?",
-            (asset_id,),
-        ).fetchone()
-    if row is None:
-        return False
-    storage_area = str(row["storage_area"])
-    relative_path = str(row["relative_path"])
-    if storage_area == "output" and is_layer_relative_path(relative_path):
-        raise HTTPException(status_code=409, detail={"code": "layer_group_requires_group_deletion"})
-    base_dir = C.OUTPUT_DIR if storage_area == "output" else C.UPLOAD_DIR
-    # 先安全删除文件；抛 HTTPException 时不删除 DB 记录
-    safe_unlink_under(str(base_dir / relative_path), base_dir)
-    # 文件删除成功或文件不存在，删除 DB 记录
-    with closing(db_connect()) as conn:
-        conn.execute("DELETE FROM assets WHERE id = ?", (asset_id,))
-    return True
+
+def delete_asset_with_result(asset_id: str) -> str | None:
+    """One asset's removal. Never discard a file still referenced by other records."""
+    file_status = None
+    try:
+        with db_transaction(immediate=True) as conn:
+            row = conn.execute("SELECT storage_area,relative_path,job_id FROM assets WHERE id=?", (asset_id,)).fetchone()
+            if row is None:
+                return None
+            relative_path = str(row["relative_path"])
+            if row["storage_area"] == "upload":
+                file_status = delete_upload_media(conn, relative_path)
+                return file_status
+            if is_layer_relative_path(relative_path):
+                raise HTTPException(status_code=409, detail={"code": "layer_group_requires_group_deletion"})
+            if row["job_id"] and conn.execute("SELECT 1 FROM jobs WHERE id=? AND status IN ('queued','running')",
+                                              (row["job_id"],)).fetchone():
+                raise HTTPException(status_code=409, detail={"code": "asset_generation_in_progress"})
+            references = output_references(conn, excluding_asset_id=asset_id)
+            if references.protects(relative_path):
+                file_status = "retained_referenced"
+            elif active_output_jobs(conn):
+                file_status = "retained_generation_in_progress"
+            else:
+                path = C.OUTPUT_DIR / relative_path
+                try:
+                    removed = safe_unlink_under(str(path), C.OUTPUT_DIR, raise_on_io_error=True)
+                    if not removed:
+                        # False also means non-regular/unsafe, not necessarily absent.
+                        try:
+                            path.lstat()
+                        except FileNotFoundError:
+                            pass
+                        else:
+                            raise OSError("not a removable file")
+                except OSError:
+                    raise HTTPException(status_code=500, detail={"code":"asset_file_delete_failed"}) from None
+                file_status = "deleted" if removed else "already_missing"
+            conn.execute("DELETE FROM assets WHERE id=?", (asset_id,))
+        return file_status
+    except sqlite3.DatabaseError:
+        raise HTTPException(status_code=500, detail={"code": "asset_metadata_update_failed",
+                            "file_status": file_status or "unknown"}) from None

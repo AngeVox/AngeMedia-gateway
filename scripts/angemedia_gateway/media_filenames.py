@@ -51,6 +51,8 @@ def safe_filename_prefix(prefix: str) -> str:
 
 
 def stable_filename(prefix: str, url: str, ext: str, stable_id: Optional[str] = None) -> str:
-    digest = hashlib.sha256((stable_id or url).encode("utf-8")).hexdigest()[:16]
+    digest = hashlib.sha256((stable_id or url).encode("utf-8")).hexdigest()
+    if prefix != "video_agnes":
+        digest = digest[:16]
     safe_prefix = safe_filename_prefix(prefix)
     return f"{safe_prefix}-{digest}{ext}"

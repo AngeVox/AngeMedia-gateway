@@ -76,11 +76,18 @@ class AgnesModernContractTest(unittest.TestCase):
             self.assertTrue(entry["selectable"])
             self.assertIsNone(entry["default_chain_order"])
             self.assertEqual(entry["video_contract"], profile.api_contract())
-            self.assertEqual(entry["ref_input_spec"]["max_total"], profile.max_images)
+            self.assertEqual(entry["ref_input_spec"]["max_total"], profile.max_total)
+            self.assertEqual(set(entry["ref_input_spec"]["roles"]),
+                             {"first_frame", "last_frame", "images", "audios"} |
+                             ({"videos"} if profile.max_videos else set()))
             self.assertEqual(entry["param_specs"]["size"]["enum_values"], list(profile.sizes))
             self.assertEqual(builtin_reference_delivery_capabilities("agnes_video", model).methods, (PUBLIC_URL,))
             route = build_route_response(RouteRequest(prompt="视频", media_type="video", requested_model=model))
             self.assertEqual(route["model"], model)
+        video_rows = [item for item in api["models"] if item["provider_id"] == "agnes_video"]
+        self.assertEqual(video_rows[0]["provider_model"], FLASH)
+        self.assertEqual(video_rows[-1]["provider_model"], "agnes-video-v2.0")
+        self.assertEqual(video_rows[-1]["policy"]["reviewed_lifecycle"], "legacy_unverified")
         self.assertEqual(VideoRequest(prompt="x").model, "agnes-video-v2.0")
 
     def test_media_roles_and_video_options_change_hash_without_exposing_urls(self):
@@ -168,14 +175,103 @@ class AgnesModernTransportTest(unittest.IsolatedAsyncioTestCase):
             ])
             req = VideoRequest(prompt="x", model=model, **media)
             submitted = await provider.submit_task(req)
-            self.assertEqual(submitted["task_id"], "public-video-id")
+            self.assertEqual(submitted["task_id"], "task-internal")
+            self.assertEqual(submitted["video_id"], "public-video-id")
             sent = provider._request_json.call_args_list[0].kwargs["json"]
             self.assertEqual(sent["model"], model)
             for name, value in media.items():
                 self.assertEqual(sent[name], value)
-            result = await provider.poll_task(submitted["task_id"], model_name=model)
+            result = await provider.poll_task(submitted["video_id"], model_name=model)
             self.assertEqual(provider._request_json.call_args.kwargs["params"], {"video_id": "public-video-id", "model_name": model})
             self.assertEqual(result["video_url"], "https://cdn.example.com/result.mp4")
+
+    async def test_current_query_id_is_not_replaced_by_async_task_id(self):
+        from angemedia_gateway.services.video_execution import VideoExecutionService
+        provider = AgnesVideoProvider("test-key", "https://agnes.example.com/v1")
+        provider._request_json = AsyncMock(return_value={"id": "job-receipt", "video_id": "query-id", "status": "queued"})
+        # Exercise production execution service, with no real endpoint or credentials.
+        service = VideoExecutionService(provider=provider, provider_enabled_func=lambda _: True)
+        with patch("angemedia_gateway.services.video_execution.require_execution_target"):
+            receipt = await service.submit(VideoRequest(prompt="fixture", model=FLASH))
+        self.assertEqual(receipt.task_id, "query-id")
+
+    async def test_receipt_without_video_query_id_stops_before_polling(self):
+        from angemedia_gateway.services.video_submit_failure import classify_video_submit_failure
+        provider = AgnesVideoProvider("test-key", "https://agnes.example.com/v1")
+        for body in ({"id": "private-other-id"}, {"task_id": "private-other-id"},
+                     {"video_id": {}, "task_id": "private-other-id"}):
+            provider._request_json = AsyncMock(return_value=body)
+            with self.assertRaises(BackendUnavailable) as caught:
+                await provider.generate_video(VideoRequest(prompt="fixture", model=PAID))
+            self.assertEqual(provider._request_json.await_count, 1)
+            self.assertTrue(caught.exception.request_committed)
+            self.assertEqual(classify_video_submit_failure(caught.exception).error_code, "video_submit_ambiguous")
+            self.assertNotIn("private-other-id", str(caught.exception))
+
+    async def test_modern_poll_never_falls_back_to_task_endpoint(self):
+        provider = AgnesVideoProvider("test-key", "https://agnes.example.com/v1")
+        for status in (400, 404, 405, 422):
+            provider._request_json = AsyncMock(side_effect=BackendUnavailable("not found", status_code=status))
+            with self.assertRaises(BackendUnavailable):
+                await provider.poll_task("path-safe-video-id", model_name=FLASH)
+            self.assertEqual(provider._request_json.await_count, 1)
+            self.assertEqual(provider._request_json.call_args.args[1], "https://agnes.example.com/agnesapi")
+
+    def test_remix_source_identity_never_counts_as_output(self):
+        from angemedia_gateway.providers.errors import ProviderProtocolError
+        for model in (PAID, FLASH):
+            result = AgnesVideoProvider.normalize_poll(
+                {"id": "async-next-id", "status": "completed", "remixed_from_video_id": "source-id",
+                 "url": "https://cdn.example.com/result.mp4"}, "query-video-id", model)
+            self.assertEqual(result["video_url"], "https://cdn.example.com/result.mp4")
+            self.assertEqual(result["task_id"], "query-video-id")
+            for body in ({"remixed_from_video_id":"source-id"},
+                         {"status":"in_progress","url":"https://cdn.example.com/not-ready.mp4"},
+                         {"url":"https://cdn.example.com/no-status.mp4"}):
+                measured = AgnesVideoProvider.normalize_poll(body, "query-video-id", model)
+                self.assertNotIn("video_url", measured)
+                self.assertNotEqual(measured.get("status"), "completed")
+            for body in ({"status":"completed","remixed_from_video_id":"https://cdn.example.com/source.mp4"},
+                         {"status":"completed","url":"video-id"},
+                         {"status":"completed","url":"http://127.0.0.1/media.mp4"},
+                         {"status":"completed","metadata":{"url":"https://cdn.example.com/compat.mp4"}}):
+                with self.assertRaises(ProviderProtocolError):
+                    AgnesVideoProvider.normalize_poll(body,"query-video-id",model)
+        legacy = AgnesVideoProvider.normalize_poll({"remixed_from_video_id":"source-id"}, "legacy-id")
+        self.assertNotIn("video_url",legacy)
+        self.assertNotEqual(legacy.get("status"),"completed")
+
+    async def test_legacy_synchronous_completion_cannot_publish_remix_only(self):
+        from angemedia_gateway.providers.errors import ProviderProtocolError
+        provider = AgnesVideoProvider("test-key","https://agnes.example.com/v1",poll_interval=0)
+        provider._request_json = AsyncMock(return_value={"status":"completed","remixed_from_video_id":"source-video"})
+        with self.assertRaises(ProviderProtocolError):
+            await provider.wait_for_video("legacy-query",model_name="agnes-video-v2.0")
+
+    async def test_structured_submit_failure_keeps_rejection_separate_from_unconfirmed_receipt(self):
+        from angemedia_gateway.providers.errors import ProviderError
+        from angemedia_gateway.services.video_submit_failure import classify_video_submit_failure
+        provider = AgnesVideoProvider("test-key", "https://agnes.example.com/v1")
+        for status, body, expected_code, expected_category in (
+            (401, {"message":"PRIVATE_UPSTREAM_BODY"}, "video_submit_rejected", "auth_failed"),
+            (402, {"message":"PRIVATE_UPSTREAM_BODY"}, "video_submit_rejected", "provider_rate_limited"),
+            (403, {"message":"PRIVATE_UPSTREAM_BODY"}, "video_submit_rejected", "auth_failed"),
+            (404, {"message":"PRIVATE_UPSTREAM_BODY"}, "video_submit_ambiguous", "ambiguous_submit"),
+            (429, {"message":"PRIVATE_UPSTREAM_BODY"}, "video_submit_rejected", "provider_rate_limited"),
+            (503, {"error":{"code":"model_not_found"}, "message":"PRIVATE_UPSTREAM_BODY"}, "video_submit_rejected", "model_unavailable"),
+            (403, {"data":{"task_id":"PRIVATE_UPSTREAM_BODY"}}, "video_submit_ambiguous", "ambiguous_submit"),
+        ):
+            with self.subTest(status=status, body=body):
+                client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(status,json=body)))
+                with patch("angemedia_gateway.adapters.agnes_video.provider_client", return_value=client):
+                    with self.assertRaises(ProviderError) as caught:
+                        await provider.submit_task(VideoRequest(prompt="fixture", model=FLASH))
+                error = caught.exception
+                failure = classify_video_submit_failure(error)
+                self.assertEqual((failure.error_code, failure.error_category), (expected_code,expected_category))
+                self.assertEqual(error.status_code,status)
+                self.assertNotIn("PRIVATE_UPSTREAM_BODY",str(error))
+                self.assertNotIn("PRIVATE_UPSTREAM_BODY",failure.human_hint)
 
     async def test_flash_image_relay_reuses_profile_and_does_not_relay_audio(self):
         from angemedia_gateway.providers.reference_delivery import ReferenceDeliveryDecision

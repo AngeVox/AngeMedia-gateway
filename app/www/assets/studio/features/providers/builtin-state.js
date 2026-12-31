@@ -3,7 +3,7 @@ import { captureSessionScope } from '../../auth.js';
 import { createPendingScope } from '../../router.js';
 import { t } from '../../i18n.js';
 import { toast } from '../../components/toast.js';
-import { safeErrorMessage } from '../../lib/safe-error.js';
+import { connectionCheckErrorKey, safeErrorMessage } from '../../lib/safe-error.js';
 import { prepareConnectionEvidence } from './connection-evidence.js';
 import { hasProviderSecretField } from './provider-validation.js';
 import { createProviderActionGate } from './provider-action-gate.js';
@@ -86,8 +86,9 @@ export function createBuiltinState(providers, owner) {
         await refresh(id, current);
       } catch (error) {
         if (current()) {
-          const message = error?.safe?.code === 'provider_connection_evidence_unavailable'
-            ? t('providers.connectionEvidenceUnavailable')
+          const messageKey = connectionCheckErrorKey(error?.safe?.code);
+          const message = messageKey
+            ? t(messageKey)
             : safeErrorMessage(error, t('providers.builtinTestError'));
           setEvidence(id, { status: 'failed', message });
         }

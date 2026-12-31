@@ -1,45 +1,9 @@
-# 视频适配拆分设计
+# 视频渠道与任务
 
-> Archived / historical design reference, not current v0.2.11 release contract.
+客户端向 `POST /v1/videos` 提交请求，使用返回的本地任务编号查询 `GET /v1/videos/{task_id}`。渠道的任务编号用于向原渠道查询进度；客户端无需自己拼接查询地址。
 
-## 为什么要拆出来
+渠道受理、处理完成和作品可下载是三个时间点。渠道还没有提供有效视频地址时，继续查看原任务；下载失败时，先查看下载状态。提交结果未知时请核对渠道记录，避免重复生成或计费。
 
-图片生成是这个网关的主线。视频生成参数多、耗时长、异步轮询复杂，如果直接堆进应用装配入口，主流程会越来越臃肿，也会影响 Agent 读取 Skill 时的清晰度。
-
-所以 v0.1.0 开始采用以下边界：
-
-- `scripts/proxy.py`：只作为兼容启动入口。
-- `server.py`：只负责 FastAPI 应用装配。
-- `routes/media.py`：保留图片/视频 HTTP 路由入口。
-- `adapters/agnes_video.py`：只负责 Agnes 视频请求结构、payload 构造、提交任务、轮询任务和返回标准化。
-- `docs/AGNES_MODEL_CALL_EXAMPLES.md`：放详细调用示例。
-- `SKILL.md`：只做简短索引，不展开视频细节。
-
-## 后续新增视频渠道的规则
-
-新增视频渠道时，不要直接把代码写进 `server.py` 或路由函数。推荐创建：
-
-```text
-adapters/<provider>_video.py
-```
-
-每个视频适配器至少包含：
-
-1. 请求模型结构。
-2. `build_payload()`。
-3. `submit_task()`。
-4. `poll_task()`。
-5. 可选的 `generate_video()` 同步等待方法。
-6. 统一返回字段：`task_id`、`status`、`video_url`、`progress`。
-
-## 为什么不把视频写入 SKILL.md
-
-视频的调用方式和宿主平台的文件发送方式变化很快。Skill 的核心任务是让 Agent 快速判断意图、生成图片、增强提示词。如果把视频长文档也写进去，会导致每次普通生图都白读一堆视频内容。
-
-所以 SKILL.md 只保留：
-
-```text
-需要视频时，查看 docs/AGNES_MODEL_CALL_EXAMPLES.md。
-```
-
-这比把视频细节塞进 Skill 更稳。
+- 接入新渠道：[视频适配器接口](video_channels/ADAPTER_CONTRACT.md)
+- 调用示例：[Agnes Video](AGNES_VIDEO_CALL_EXAMPLES.md)
+- 型号与输入：[视频生成](SKILL_VIDEO_GENERATION.md)

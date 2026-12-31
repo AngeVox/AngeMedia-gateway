@@ -64,6 +64,32 @@ class ConversationApiTest(unittest.TestCase):
         self.assertEqual(set(response.json()["session"]), {"id", "title", "status", "created_at", "updated_at"})
         return response.json()["session"]["id"]
 
+    def test_search_sources_belong_to_one_answer_across_pages_and_account_boundaries(self):
+        from uuid import uuid4
+        from angemedia_gateway.repositories.assistant_runtime import AssistantRunRepository
+        from angemedia_gateway.services.assistant_web_search import observation
+        sid = self.create()
+        repo = AssistantRunRepository()
+        def turn(output):
+            run = repo.admit(sid, uuid4().hex, {"message": "local test"}).run
+            lease = repo.claim(run["id"])
+            repo.publish_message(lease, "user", "question")
+            repo.finish(lease, answer="answer", output=output)
+        saved = observation("ok", sources=[{"url": "https://docs.python.org/3/",
+            "title": "Python", "snippet": "Documentation"}], fetched_at="2026-12-27T01:02:03+00:00")
+        turn({"web_search": saved, "unrelated_field": "do not project"})
+        turn({})
+        page = self.client.get(f"{BASE}/{sid}?message_limit=2").json()
+        self.assertNotIn("web_search", str(page["messages"]))
+        older = self.client.get(f"{BASE}/{sid}?message_limit=2&before=" + page["before"]).json()
+        user, answer = older["messages"]
+        self.assertNotIn("web_search", user)
+        self.assertEqual(answer["web_search"], saved)
+        self.assertNotIn("unrelated_field", str(older))
+        self.assertEqual(self.other.get(f"{BASE}/{sid}").status_code, 404)
+        self.assertEqual(self.client.delete(f"{BASE}/{sid}").status_code, 200)
+        self.assertEqual(self.client.get(f"{BASE}/{sid}").status_code, 404)
+
     def test_all_operations_require_admin_cookie_and_reject_gateway_key(self):
         with TestClient(app) as anonymous:
             key = create_gateway_api_key(name="conversation-api")["key"]

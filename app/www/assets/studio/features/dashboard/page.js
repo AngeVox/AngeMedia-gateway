@@ -6,10 +6,12 @@ import { el, mount } from '../../components/dom.js';
 import { pageHeader, panel, metricCard } from '../../components/page.js';
 import { badge, statusBadge } from '../../components/badges.js';
 import { emptyState, errorState, loadingState } from '../../components/states.js';
-import { doubleConfirmModal } from '../../components/modal.js?v=web-studio-2j';
+import { recordCleanupModal } from '../../components/record-cleanup.js';
 import { formatBytes, formatDate, shortId } from '../../lib/format.js';
-import { displayJobErrorCategory, displayJobErrorHint } from '../../lib/job-display.js';
+import { displayJobErrorCategory, displayJobErrorHint, displayJobProvider } from '../../lib/job-display.js';
 import { safeText } from '../../lib/security.js';
+import { assetDisplayName, isImageAsset, safeAssetHref } from '../../lib/asset-url.js';
+import { layerGroupHref } from '../../components/layer-group.js';
 import { recentJobCard } from '../../components/recent-job-card.js';
 import { navigate, createRenderScope } from '../../router.js';
 import { clearHiddenSince, hideOlderThanNow, isAfterHiddenSince } from '../../lib/local-display-filters.js?v=web-studio-2j';
@@ -41,7 +43,7 @@ function providerSummaryCard(provider) {
   );
 }
 
-function queuePanel(summary) {
+function queuePanel(summary, health, session) {
   const counts = summary?.queue?.status_counts || {};
   const kinds = summary?.queue?.kind_counts || {};
   return panel({ title: t('dashboard.queue') },
@@ -54,6 +56,12 @@ function queuePanel(summary) {
     el('div', { class: 'dashboard-kind-strip' },
       badge(`${t('jobs.image')} ${kinds.image || 0}`, 'info'),
       badge(`${t('jobs.video')} ${kinds.video || 0}`, 'violet'),
+    ),
+    el('dl', { class: 'dashboard-system-strip' },
+      el('dt', {}, t('dashboard.health')),
+      el('dd', {}, health.status === 'ok' ? t('dashboard.ready') : t('dashboard.notConnected')),
+      el('dt', {}, t('dashboard.session')),
+      el('dd', {}, session.authenticated ? `${t('dashboard.signedIn')} · ${safeText(session.username || '-', 60)}` : t('dashboard.notAuthenticated')),
     ),
   );
 }
@@ -116,25 +124,32 @@ function cleanupJobsButton(items, reload) {
     size: 'sm',
     variant: 'danger',
     disabled: !ids.length,
-    onClick: () => doubleConfirmModal({
-      title: t('jobs.cleanupTitle'),
-      message: t('jobs.cleanupMessage'),
-      secondMessage: t('jobs.cleanupSecondMessage'),
-      confirmText: t('jobs.cleanupConfirmText'),
-      confirmLabel: t('jobs.cleanupAction'),
-      cancelLabel: t('common.cancel'),
-      danger: true,
-      onConfirm: async ({ isActive }) => {
-        await api.post('/admin/jobs/cleanup', {
-          job_ids: ids,
-          statuses: ['succeeded', 'failed', 'canceled'],
-          limit: ids.length,
-          confirm: t('jobs.cleanupConfirmText'),
-        });
-        if (isActive()) await reload();
-      },
+    onClick: () => recordCleanupModal({
+      kind: 'jobs', selection: { job_ids: ids },
+      onDone: async (_result, isActive) => { if (isActive()) await reload(); },
     }),
   });
+}
+
+function recordTools(actions) {
+  return el('details', { class: 'dashboard-record-tools' },
+    el('summary', { class: 'btn btn-sm' }, t('jobs.recordManagement')),
+    el('div', { class: 'dashboard-record-actions' }, actions),
+  );
+}
+
+function dashboardAssetThumbnail(asset, title) {
+  const groupHref = layerGroupHref(asset.layer_group);
+  const href = groupHref || (asset.id ? '#/assets/' + encodeURIComponent(asset.id) : '#/assets');
+  const frame = el('a', { class: 'dashboard-asset-thumb', href, ariaLabel: title });
+  const path = safeAssetHref(asset.url_path);
+  const fallback = () => mount(frame, el('span', {}, t(isImageAsset(asset) ? 'assets.image' : 'assets.video')));
+  const src = !groupHref && isImageAsset(asset) && /\.(?:png|jpe?g|webp|avif|gif)$/i.test(path)
+    ? api.assetUrl(path, { thumbnail: true }) : '';
+  if (src) {
+    mount(frame, el('img', { src, alt: '', loading: 'lazy', decoding: 'async', onerror: fallback }));
+  } else fallback();
+  return frame;
 }
 
 function recentFailuresPanel(summary, reload) {
@@ -143,9 +158,11 @@ function recentFailuresPanel(summary, reload) {
   return panel({
     title: t('dashboard.recentFailures'),
     actions: [
-      clearRecentButton('dashboard.clearRecent', RECENT_FAILURES_CLEAR_KEY, reload),
-      cleanupJobsButton(failures, reload),
-      restoreRecentButton(RECENT_FAILURES_CLEAR_KEY, reload),
+      recordTools([
+        clearRecentButton('dashboard.clearRecent', RECENT_FAILURES_CLEAR_KEY, reload),
+        cleanupJobsButton(failures, reload),
+        restoreRecentButton(RECENT_FAILURES_CLEAR_KEY, reload),
+      ]),
       button(t('common.viewMore'), { size: 'sm', onClick: () => navigate('#/jobs') }),
     ],
   },
@@ -165,24 +182,32 @@ function recentAssetsPanel(summary, reload) {
   return panel({
     title: t('dashboard.recentAssets'),
     actions: [
-      clearRecentButton('dashboard.clearRecent', RECENT_ASSETS_CLEAR_KEY, reload),
-      restoreRecentButton(RECENT_ASSETS_CLEAR_KEY, reload),
+      recordTools([
+        clearRecentButton('dashboard.clearRecent', RECENT_ASSETS_CLEAR_KEY, reload),
+        restoreRecentButton(RECENT_ASSETS_CLEAR_KEY, reload),
+      ]),
       button(t('common.viewMore'), { size: 'sm', onClick: () => navigate('#/assets') }),
     ],
   },
     el('div', { class: 'panel-body dashboard-asset-list' },
-      assets.length ? assets.map((asset) => el('article', { class: 'dashboard-asset-row' },
-        el('div', { class: 'truncate' },
-          el('strong', { class: 'truncate' }, safeText(asset.filename || asset.id || '-', 80)),
+      assets.length ? assets.map((asset) => {
+        const title = safeText(assetDisplayName(asset), 72);
+        return el('article', { class: 'dashboard-asset-row' },
+          dashboardAssetThumbnail(asset, title),
+          el('div', { class: 'dashboard-asset-info' },
+            el('strong', { class: 'truncate', title }, title),
           el('p', { class: 'card-subtitle' },
-            `${safeText(asset.media_type || '-', 24)} · ${safeText(asset.provider || '-', 48)} · ${formatDate(asset.created_at)}`,
+            `${t(isImageAsset(asset) ? 'assets.image' : 'assets.video')} · ${safeText(displayJobProvider(asset.provider) || '-', 72)}`,
+          ),
+          el('p', { class: 'card-subtitle' }, formatDate(asset.created_at),
           ),
         ),
         el('div', { class: 'action-row' },
-          asset.job?.status ? statusBadge(asset.job.status, t(`jobs.${asset.job.status}`)) : badge(t('assets.legacy'), 'muted'),
+          asset.job?.status ? statusBadge(asset.job.status, t(`jobs.${asset.job.status}`)) : badge(t(asset.source === 'upload' ? 'assets.upload' : 'assets.legacy'), 'muted'),
           button(t('dashboard.reviewAssets'), { size: 'sm', onClick: () => navigate('#/assets') }),
         ),
-      )) : emptyState(t('dashboard.noRecentAssets')),
+      );
+      }) : emptyState(t('dashboard.noRecentAssets')),
     ),
   );
 }
@@ -239,44 +264,42 @@ export async function render() {
           button(t('dashboard.reviewAssets'), { onClick: () => navigate('#/assets') }),
         ],
       }),
-      el('div', { class: 'metric-grid' },
-        metricCard({ label: t('dashboard.health'), value: health.status === 'ok' ? t('dashboard.ready') : t('dashboard.notConnected'), meta: t('topbar.gatewayOnline'), tone: 'teal', icon: '◎' }),
-        metricCard({ label: t('dashboard.session'), value: session.authenticated ? t('dashboard.signedIn') : t('dashboard.notAuthenticated'), meta: session.username || '-', tone: 'blue', icon: '◇' }),
+      el('div', { class: 'metric-grid dashboard-overview' },
         metricCard({ label: t('dashboard.assets'), value: String(assetCounts.total || 0), meta: `${assetCounts.image || 0} ${t('assets.image')} · ${assetCounts.video || 0} ${t('assets.video')}`, tone: 'violet', icon: '▧' }),
-        metricCard({ label: t('dashboard.jobs'), value: String(queue.active_total || 0), meta: `${failedCount} ${t('dashboard.failedJobs')}`, tone: 'gold', icon: '▤' }),
+        metricCard({ label: t('diagnostics.queueActive'), value: String(queue.active_total || 0), meta: `${failedCount} ${t('dashboard.failedJobs')}`, tone: 'gold', icon: '▤' }),
         metricCard({ label: t('dashboard.providers'), value: providerDataComplete ? String(providers.length) : '—', meta: providerDataComplete ? t('availability.counts').replace('{builtin}', String(builtinCount)).replace('{custom}', String(customProviders.length)).replace('{configured}', String(configuredCount)) + ` · ${keys.length} ${t('dashboard.activeKeys')}` : t('availability.incomplete'), tone: 'teal', icon: '✣' }),
       ),
       el('div', { class: 'dashboard-grid' },
-        panel({
-          title: t('dashboard.recentJobs'),
-          actions: [
-            clearRecentButton('dashboard.clearRecent', RECENT_JOBS_CLEAR_KEY, reload),
-            cleanupJobsButton(jobs, reload),
-            restoreRecentButton(RECENT_JOBS_CLEAR_KEY, reload),
-            button(t('common.viewMore'), { size: 'sm', onClick: () => navigate('#/jobs') }),
-          ],
-        },
-          el('div', { class: 'panel-body' },
-            jobs.length ? el('div', { class: 'recent-strip' }, jobs.slice(0, 4).map(recentJobCard)) :
-              emptyState(t('jobs.empty')),
+        el('div', { class: 'dashboard-work' },
+          recentAssetsPanel(summary, reload),
+          panel({
+            title: t('dashboard.recentJobs'),
+            actions: [
+              recordTools([
+                clearRecentButton('dashboard.clearRecent', RECENT_JOBS_CLEAR_KEY, reload),
+                cleanupJobsButton(jobs, reload),
+                restoreRecentButton(RECENT_JOBS_CLEAR_KEY, reload),
+              ]),
+              button(t('common.viewMore'), { size: 'sm', onClick: () => navigate('#/jobs') }),
+            ],
+          },
+            el('div', { class: 'panel-body' },
+              jobs.length ? el('div', { class: 'recent-strip' }, jobs.slice(0, 4).map(recentJobCard)) :
+                emptyState(t('jobs.empty')),
+            ),
           ),
+          recentFailuresPanel(summary, reload),
         ),
         el('aside', { class: 'side-stack' },
-          queuePanel(summary),
+          queuePanel(summary, health, session),
           storagePanel(summary),
-        ),
-      ),
-      el('div', { class: 'dashboard-grid dashboard-grid-bottom' },
-        recentFailuresPanel(summary, reload),
-        recentAssetsPanel(summary, reload),
-      ),
-      el('div', { class: 'dashboard-grid dashboard-grid-bottom' },
-        panel({
-          title: t('dashboard.providerSummary'),
-          actions: [button(t('common.viewMore'), { size: 'sm', onClick: () => navigate('#/providers') })],
-        },
-          el('div', { class: 'panel-body provider-summary' },
-            !providerDataComplete ? errorState(t('availability.incomplete')) : providers.length ? providers.slice(0, 4).map(providerSummaryCard) : emptyState(t('dashboard.noProviders')),
+          panel({
+            title: t('dashboard.providerSummary'),
+            actions: [button(t('common.viewMore'), { size: 'sm', onClick: () => navigate('#/providers') })],
+          },
+            el('div', { class: 'panel-body provider-summary' },
+              !providerDataComplete ? errorState(t('availability.incomplete')) : providers.length ? providers.slice(0, 4).map(providerSummaryCard) : emptyState(t('dashboard.noProviders')),
+            ),
           ),
         ),
       ),

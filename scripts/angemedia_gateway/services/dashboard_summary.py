@@ -38,7 +38,7 @@ class DashboardSummaryService:
         )
         assets = list_assets(limit=self.RECENT_ASSET_LIMIT, offset=0)
         return {
-            "queue": self._queue_summary(),
+            "queue": self.queue_summary(),
             "storage": self._storage_summary() if include_storage else None,
             "assets": self._asset_counts(),
             "recent_jobs": [self._safe_job_item(job) for job in recent_jobs],
@@ -46,7 +46,7 @@ class DashboardSummaryService:
             "recent_assets": [safe_asset_summary(asset) for asset in assets],
         }
 
-    def _queue_summary(self) -> dict[str, Any]:
+    def queue_summary(self) -> dict[str, Any]:
         status_counts = {
             status: count_jobs(status=status)
             for status in sorted(VALID_JOB_STATUSES)

@@ -4,12 +4,20 @@ on:
   push:
     tags:
       - 'v*'
+  # Explicit recovery, not a new version publication.
+  workflow_dispatch:
+
+# Retries of the same tag must not race to claim it.
+concurrency:
+  group: release-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - uses: actions/checkout@v5
@@ -69,7 +77,7 @@ jobs:
           mapfile -t js_files < <(find app/www/assets -type f -name '*.js' | sort)
           if ((${#js_files[@]} == 0)); then
             echo "No JavaScript files found for syntax check"
-            exit 0
+            exit 1
           fi
           for f in "${js_files[@]}"; do
             node --check "$f"
@@ -95,17 +103,23 @@ jobs:
           tar czf "$skill" -C "$skill_stage" .
           ls -lh "$gateway" "$skill"
 
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
+      - name: Stage verified source, skill and notes
+        uses: actions/upload-artifact@v4
         with:
-          body_path: ${{ runner.temp }}/angemedia-release-notes.md
-          files: |
+          name: release-inputs
+          path: |
             angemedia-gateway-${{ github.ref_name }}.tar.gz
             angemedia-skill-${{ github.ref_name }}.tar.gz
-          fail_on_unmatched_files: true
-          generate_release_notes: true
-          draft: false
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Stage notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/angemedia-release-notes.md
+          if-no-files-found: error
+          overwrite: true
 
   publish_docker:
     needs: build
@@ -116,3 +130,103 @@ jobs:
     secrets:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  publish_release:
+    needs: [build, publish_docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      IMAGE: ${{ needs.publish_docker.outputs.image }}
+      DIGEST: ${{ needs.publish_docker.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-inputs
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: notes
+      - name: Prepare verified image reference and archive hashes
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ && -n "$IMAGE" ]]
+          printf '\nDocker (linux/amd64, linux/arm64): `%s:%s` · `%s@%s`\n' "$IMAGE" "$GITHUB_REF_NAME" "$IMAGE" "$DIGEST" >> notes/angemedia-release-notes.md
+          cd dist
+          sha256sum "angemedia-gateway-${GITHUB_REF_NAME}.tar.gz" "angemedia-skill-${GITHUB_REF_NAME}.tar.gz" > SHA256SUMS
+      - name: Check whether the release is already public
+        id: receipt
+        run: |
+          set -euo pipefail
+          if result=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft' 2>&1); then
+            case "$result" in
+              true) echo "public=false" >> "$GITHUB_OUTPUT" ;;
+              false) echo "public=true" >> "$GITHUB_OUTPUT" ;;
+              *) exit 1 ;;
+            esac
+          else
+            [[ "$result" == *"release not found"* ]] || { echo "$result" >&2; exit 1; }
+            echo "public=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify existing public release without overwriting
+        if: steps.receipt.outputs.public == 'true'
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse 'HEAD^{commit}')
+          python3 tools/release/reconcile.py verify-public --tag "$GITHUB_REF_NAME" --digest "$DIGEST" --source-commit "$sha"
+      - name: Stage release as a draft
+        if: steps.receipt.outputs.public == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: notes/angemedia-release-notes.md
+          files: |
+            dist/angemedia-gateway-${{ github.ref_name }}.tar.gz
+            dist/angemedia-skill-${{ github.ref_name }}.tar.gz
+            dist/SHA256SUMS
+          fail_on_unmatched_files: true
+          draft: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+      - name: Read back assets before publishing
+        if: steps.receipt.outputs.public == 'false'
+        run: |
+          set -euo pipefail
+          mkdir downloaded
+          gh release download "$GITHUB_REF_NAME" --dir downloaded
+          if ! diff -qr dist downloaded >/dev/null; then
+            echo "Draft assets differ from staged release files; nothing was published" >&2; exit 1
+          fi
+          (cd downloaded && sha256sum -c ../dist/SHA256SUMS)
+          gh release edit "$GITHUB_REF_NAME" --draft=false
+
+  promote_latest:
+    needs: [publish_release]
+    if: ${{ always() && !cancelled() && (github.event_name == 'workflow_dispatch' || (needs.publish_release.result == 'success' && !contains(github.ref_name, '-'))) }}
+    # The mutable alias belongs to the repository, not an individual release.
+    # A superseded pending job is safe: its replacement reconciles the current
+    # stable release after lock acquisition, regardless of the triggering tag.
+    concurrency:
+      group: docker-release-latest-${{ github.repository }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      IMAGE: ${{ vars.DOCKERHUB_REPOSITORY }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Reconcile the verified current stable release
+        run: python3 tools/release/reconcile.py reconcile

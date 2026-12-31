@@ -28,20 +28,20 @@ def child_runtime(path):
 def submit_exit(path, job_id, boundary):
     helper, (runtime, request, uploads) = child_runtime(path)
     if boundary == 'before_commit':
-        from angemedia_gateway.services import video_job_worker
-        original = video_job_worker.bind_video_job_origin
+        from angemedia_gateway.services import video_stage_transition
+        original = video_stage_transition.bind_video_job_origin
         def terminate(*args):
             original(*args)
             (C.DB_FILE.parent/'boundary.json').write_text(json.dumps({'uploads':len(uploads),'submits':request.await_count}))
             os._exit(23)
-        with patch.object(video_job_worker, 'bind_video_job_origin', side_effect=terminate):
+        with patch.object(video_stage_transition, 'bind_video_job_origin', side_effect=terminate):
             runtime.handle(helper.message(job_id))
     runtime.handle(helper.message(job_id)); os._exit(24)
 
 
 def continue_child(path, job_id, output):
     helper, (runtime, request, uploads) = child_runtime(path)
-    request.side_effect = [{'status':'completed','video_url':'https://example.invalid/complete.mp4'}]*2
+    request.side_effect = [{'status':'completed','url':'https://example.invalid/complete.mp4'}]*2
     try:
         states = [runtime.handle(helper.message(job_id))['status'] for _ in range(2)]
         output.put((states,len(uploads),request.await_count))

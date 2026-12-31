@@ -58,6 +58,76 @@ class ProposalToolsTest(ActionFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(view['version'], 2); self.assertEqual(view['review']['request']['prompt'], prompt)
         self.assertEqual(view['review']['request']['size'], '1024x2048')
 
+    async def test_superseded_revision_replay_does_not_borrow_current_task(self):
+        ctx = self.context()
+        original = (await self.create(ctx))['data']['action']
+
+        async def revise(version, prompt, size, call_id):
+            return await execute_action_tool(ctx, 'revise_media_proposal', {
+                'action_id': original['id'], 'version': version,
+                'changes': {'prompt': prompt, 'size': size}}, call_id)
+
+        blue = await revise(1, 'blue', '1024x2048', 'blue-revision')
+        self.assertEqual(blue['status'], 'done', blue)
+        old = self.service.inspect(original['id'], access=self.alice)
+        current_replay = await revise(1, 'blue', '1024x2048', 'blue-revision')
+        self.assertFalse(current_replay['data']['created'])
+        self.assertEqual(current_replay['data']['action']['status'], 'draft')
+        self.assertTrue(current_replay['data']['requires_human_confirmation'])
+        red = await revise(2, 'red', '1024x1024', 'red-revision')
+        self.assertEqual(red['status'], 'done', red)
+        latest = self.service.inspect(original['id'], access=self.alice)
+        self.assert_code('action_version_conflict', self.confirm, old)
+
+        for submitted in (False, True):
+            if submitted:
+                self.assertTrue(self.confirm(latest)['created'])
+            replay = await revise(1, 'blue', '1024x2048', 'blue-revision')
+            self.assertEqual(replay['status'], 'done', replay)
+            self.assertFalse(replay['data']['created'])
+            receipt = replay['data']['action']
+            self.assertEqual((receipt['version'], receipt['current_version'], receipt['status']),
+                             (2, 3, 'superseded'))
+            self.assertEqual((receipt['prompt_excerpt'], receipt['parameters']['size']), ('blue', '1024x2048'))
+            self.assertEqual(receipt['cost'], blue['data']['action']['cost'])
+            self.assertIsNone(receipt['job'])
+            self.assertFalse(replay['data']['requires_human_confirmation'])
+            self.assertEqual(replay['data']['next_step'], 'media_action_list')
+            observation = await execute_action_tool(ctx, 'media_action_list', {}, 'read-current')
+            actual = observation['data']['items'][0]
+            self.assertEqual((actual['version'], actual['current_version'], actual['status']),
+                             (3, 3, 'submitted' if submitted else 'draft'))
+            self.assertEqual((actual['prompt_excerpt'], actual['parameters']['size']), ('red', '1024x1024'))
+            if submitted:
+                self.assertEqual(actual['job']['id'], self.service.inspect(original['id'], access=self.alice)['job']['id'])
+                self.assertFalse(self.confirm(latest)['created'])
+            else:
+                self.assertIsNone(actual['job'])
+            self.assertEqual(self.counts(), (1, 1, 1) if submitted else (0, 0, 0))
+            self.assert_code('action_version_conflict', self.confirm, old)
+
+    async def test_revoked_native_revision_replay_does_not_restore_deleted_review(self):
+        ctx = self.context()
+        original = (await self.create(ctx))['data']['action']
+        change = {'action_id': original['id'], 'version': 1, 'changes': {'prompt': 'blue'}}
+        blue = await execute_action_tool(ctx, 'revise_media_proposal', change, 'blue-revision')
+        self.assertEqual(blue['status'], 'done')
+        red = await execute_action_tool(ctx, 'revise_media_proposal', {
+            'action_id': original['id'], 'version': 2, 'changes': {'prompt': 'red'}}, 'red-revision')
+        self.assertEqual(red['status'], 'done')
+        old = self.service.inspect(original['id'], access=self.alice)
+        self.service.revoke(original['id'], access=self.alice)
+        replay = await execute_action_tool(ctx, 'revise_media_proposal', change, 'blue-revision')
+        self.assertEqual(replay, {'tool': 'revise_media_proposal', 'status': 'error', 'code': 'action_revoked'})
+        actual = self.service.inspect(original['id'], access=self.alice)
+        self.assertEqual((actual['version'], actual['status']), (3, 'revoked'))
+        self.assertIsNone(actual['review'])
+        self.assertIsNone(actual['job'])
+        self.assert_code('action_not_draft', self.confirm, old)
+        self.assertEqual(self.counts(), (0, 0, 0))
+        with closing(db_connect()) as conn:
+            self.assertEqual(conn.execute('SELECT count(*) FROM assistant_action_revisions WHERE body_json IS NOT NULL').fetchone()[0], 0)
+
     async def test_video_25_tool_preserves_explicit_protocol_fields(self):
         result = await execute_action_tool(self.context(), 'propose_video', {'request': {'prompt': '山谷推进',
             'model': 'agnes-video-v2.5', 'seconds': '6'}}, 'native-video')
@@ -165,6 +235,72 @@ class HumanActionHttpTest(ActionFixture, unittest.TestCase):
         self.assertEqual(revised.status_code, 200, revised.text)
         self.assertEqual(self.post(action).status_code, 409)
         self.assertEqual(self.post(revised.json()['action']).status_code, 202)
+
+    def test_http_superseded_revision_replays_keep_exact_old_review_without_new_receipt(self):
+        original = self.propose(service=AssistantActionService())
+        change = {'version': 1, 'request_key': uuid4().hex, 'changes': {'prompt': 'blue', 'size': '1024x2048'}}
+        first = self.post(original, 'revisions', body=change)
+        self.assertEqual(first.status_code, 200, first.text)
+        old = first.json()['action']
+        current_replay = self.post(original, 'revisions', body=change)
+        self.assertEqual(current_replay.status_code, 200)
+        self.assertFalse(current_replay.json()['created'])
+        self.assertEqual(current_replay.json()['action']['status'], 'draft')
+        second = self.post(old, 'revisions', body={'version': 2, 'request_key': uuid4().hex,
+                           'changes': {'prompt': 'red', 'size': '1024x1024'}})
+        self.assertEqual(second.status_code, 200, second.text)
+        latest = second.json()['action']
+        for submitted in (False, True):
+            self.assertEqual(self.post(old).status_code, 409)
+            if submitted:
+                self.assertEqual(self.post(latest).status_code, 202)
+            replay = self.post(original, 'revisions', body=change)
+            self.assertEqual(replay.status_code, 200, replay.text)
+            self.assertFalse(replay.json()['created'])
+            receipt = replay.json()['action']
+            self.assertEqual((receipt['version'], receipt['current_version'], receipt['status']),
+                             (2, 3, 'superseded'))
+            self.assertEqual(receipt['review'], old['review'])
+            self.assertEqual(receipt['binding_digest'], old['binding_digest'])
+            self.assertEqual(receipt['expires_ms'], old['expires_ms'])
+            self.assertIsNone(receipt['job'])
+            self.assertIsNone(receipt['confirmed_at'])
+            self.assertEqual(receipt['confirmed_acknowledgements'], [])
+            actual = self.page()['items'][0]
+            self.assertEqual((actual['version'], actual['current_version'], actual['status']),
+                             (3, 3, 'submitted' if submitted else 'draft'))
+            self.assertEqual((actual['review']['request']['prompt'], actual['review']['request']['size']), ('red', '1024x1024'))
+            if submitted:
+                self.assertIsNotNone(actual['job'])
+                self.assertIsNotNone(actual['confirmed_at'])
+                self.assertIn('may_incur_cost', actual['confirmed_acknowledgements'])
+                confirmation_replay = self.post(latest)
+                self.assertEqual(confirmation_replay.status_code, 200)
+                self.assertEqual(confirmation_replay.json()['action']['job'], actual['job'])
+            else:
+                self.assertIsNone(actual['job'])
+            self.assertEqual(self.counts(), (1, 1, 1) if submitted else (0, 0, 0))
+            self.assertEqual(self.post(old).status_code, 409)
+
+    def test_http_revoked_revision_replay_keeps_erased_payload_unavailable(self):
+        original = self.propose(service=AssistantActionService())
+        change = {'version': 1, 'request_key': uuid4().hex, 'changes': {'prompt': 'blue'}}
+        old = self.post(original, 'revisions', body=change).json()['action']
+        latest = self.post(old, 'revisions', body={'version': 2, 'request_key': uuid4().hex,
+                          'changes': {'prompt': 'red'}}).json()['action']
+        self.assertEqual(self.post(latest, 'revoke', body={}).status_code, 200)
+        replay = self.post(original, 'revisions', body=change)
+        self.assertEqual(replay.status_code, 409)
+        self.assertEqual(replay.json()['detail']['code'], 'action_revoked')
+        actual = self.page()['items'][0]
+        self.assertEqual((actual['version'], actual['status']), (3, 'revoked'))
+        self.assertIsNone(actual['review'])
+        self.assertIsNone(actual['job'])
+        self.assertEqual(self.post(old).status_code, 409)
+        self.assertEqual(self.post(latest).status_code, 409)
+        self.assertEqual(self.counts(), (0, 0, 0))
+        with closing(db_connect()) as conn:
+            self.assertEqual(conn.execute('SELECT count(*) FROM assistant_action_revisions WHERE body_json IS NOT NULL').fetchone()[0], 0)
 
     def test_invalid_confirmation_never_echoes_raw_body_or_accepts_confirmed_true(self):
         action = self.propose()

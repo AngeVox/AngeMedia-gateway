@@ -12,6 +12,7 @@ from ..assistant_action_access import ProposalRunAccess, authorize_action_access
 from ..db.connection import db_transaction
 from ..db.readonly_scope import readonly_database
 from ..job_submission import JobSubmissionKey, submission_intent_hash
+from ..providers.catalog.snapshot import catalog_scope, CatalogSnapshotUnavailable
 from ..repositories import assistant_actions as repository
 from ..repositories.assistant_action_execution import MARKER, save_grant
 from .assistant_action_preparation import ActionPreparer
@@ -88,6 +89,8 @@ class AssistantActionService:
             action = repository.owned_action(conn, action_id, access)
             repository.append_revision(conn, action, key=key, fingerprint=fingerprint, candidate=candidate,
                                        expires_ms=self.clock() + self.ttl_ms)
+            if isinstance(access, ProposalRunAccess):
+                access.repository.record_proposal_commit(conn, access.lease, action['id'], action['version'])
             return {'created': True, 'action': self._view(conn, action)}
 
     def inspect(self, action_id, *, access):
@@ -134,6 +137,8 @@ class AssistantActionService:
             action['version'] += 1
             repository.append_revision(conn, action, key=key, fingerprint=fingerprint, candidate=candidate,
                                        expires_ms=self.clock() + self.ttl_ms)
+            if isinstance(access, ProposalRunAccess):
+                access.repository.record_proposal_commit(conn, access.lease, action['id'], action['version'])
             return {'created': True, 'action': self._view(conn, action)}
 
     def revoke(self, action_id, *, access):
@@ -158,7 +163,16 @@ class AssistantActionService:
             if action['status'] == 'submitted': return {'created': False, 'action': self._view(conn, action)}
             revision = self._draft(conn, action, access, confirmation.version)
             body = json.loads(revision['body_json'])
-        candidate = self.preparer.prepare(body['kind'], body['request'])
+        # Old unconfirmed drafts predate version binding. Ask for an explicit revision;
+        # never convert approval for an old review into approval for today's catalog.
+        pin = body['admission'].get('catalog_digest')
+        if not pin:
+            raise ActionError('action_environment_changed')
+        try:
+            with catalog_scope(pin, path=self.db_path):
+                candidate = self.preparer.prepare(body['kind'], body['request'])
+        except CatalogSnapshotUnavailable:
+            raise ActionError('action_environment_changed') from None
         current = candidate.body()
         if not current['review']['allowed']: raise ActionError('action_policy_denied')
         if candidate.digest != confirmation.binding_digest: raise ActionError('action_environment_changed')

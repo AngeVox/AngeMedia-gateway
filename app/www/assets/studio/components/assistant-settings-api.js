@@ -23,7 +23,7 @@ export async function testAssistantConnection(form) {
   return api.post('/admin/assistant/test', assistantRuntimePayload(form));
 }
 
-export async function saveAssistantSettings({ enabled, baseUrl, apiKey, model }) {
+export async function saveAssistantSettings({ enabled, baseUrl, apiKey, model, allowPaid, allowAgnes }) {
   const settings = {
     ANGE_ASSISTANT_ENABLED: enabled ? 'true' : 'false',
     ANGE_LLM_BASE_URL: String(baseUrl || '').trim(),
@@ -31,5 +31,7 @@ export async function saveAssistantSettings({ enabled, baseUrl, apiKey, model })
   };
   const key = String(apiKey || '').trim();
   if (key) settings.ANGE_LLM_API_KEY = key;
+  if (typeof allowPaid === 'boolean') settings.ANGE_ASSISTANT_ALLOW_PAID = String(allowPaid);
+  if (typeof allowAgnes === 'boolean') settings.ANGE_ASSISTANT_ALLOW_AGNES = String(allowAgnes);
   return api.post('/admin/config', { settings });
 }

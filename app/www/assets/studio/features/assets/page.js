@@ -174,6 +174,7 @@ function openJobFromAsset(asset) {
 }
 
 function assetJobStrip(asset) {
+  if (asset.source === 'upload' && !asset.job?.job_id && !asset.job_id && !asset.generation?.id) return null;
   const job = asset.job || null;
   const generation = asset.generation || null;
   const stage = ['queued', 'running'].includes(job?.status) && job.stage;
@@ -231,9 +232,11 @@ function assetActions(asset, reload) {
       danger: true,
       errorMessage: t('assets.deleteError'),
       onConfirm: async ({ isActive }) => {
-        await api.delete(`/assets/${encodeURIComponent(asset.id)}`);
+        const result = await api.delete(`/assets/${encodeURIComponent(asset.id)}`);
         if (!isActive()) return;
-        toast(t('assets.deleteSuccess'), 'success');
+        const fileStatus = result.file_status;
+        toast(t(fileStatus === 'retained_referenced' || fileStatus === 'retained_generation_in_progress'
+          ? 'assets.deleteRetained' : 'assets.deleteSuccess'), 'success');
         await reload();
       },
     }),
@@ -255,7 +258,9 @@ function assetCard(asset, reload) {
       ),
       assetTags(asset),
       assetJobStrip(asset),
-      metaGrid([
+      el('details', { class: 'asset-inspector' },
+        el('summary', {}, t('assets.details')),
+        metaGrid([
         { label: t('assets.size'), value: formatBytes(asset.size) },
         { label: t('assets.jobId'), value: asset.job_id ? shortId(asset.job_id) : '-' },
         { label: t('assets.generation'), value: asset.generation?.id ? shortId(asset.generation.id) : '-' },
@@ -266,6 +271,7 @@ function assetCard(asset, reload) {
         title: prompt,
         'aria-hidden': prompt ? null : 'true',
       }, prompt),
+      ),
     ),
     assetActions(asset, reload),
   );

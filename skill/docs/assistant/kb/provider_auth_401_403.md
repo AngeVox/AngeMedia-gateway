@@ -1,7 +1,9 @@
-# Provider 401 / 403 Runbook
+# 渠道认证 401 / 403 / Provider authentication
 
-Provider 返回 401/403 通常属于 auth_failed，但 403 也可能表示账号没有目标模型权限。先看 channel_safe_summary 的 enabled、key_configured 和 default_model，再看 Job 的 error_category/human_hint。不要在排障回复中显示 API Key、认证头或 Provider 原始响应。
+## 401、403、认证失败或模型没有权限怎么办？
 
-如果同一个 key 对旧模型可用、对新模型稳定 403，应优先考虑模型权限或账号区域边界，而不是自动切换域名、重复提交或改写请求。若所有模型都 401/403，再检查 key 是否配置到正确渠道和服务区域。
+检查该渠道是否启用、密钥是否已配置、账号状态和当前选择的模型。如果同一密钥能获取模型列表或使用旧模型，却不能生成新模型，可能是模型权限、账号地区、服务政策或余额问题，而不一定是密钥错误。连接测试只验证已配置的渠道及对应请求，不能确认所有模型可生成。先核对服务商账号，避免自动重提。
 
-连接测试只能用于验证已配置渠道，不能把任意用户 URL 当作探测目标。
+## What do 401, 403 or model access errors mean?
+
+Check whether the channel is enabled, its key is configured, and the account can access the selected model. A key that lists models or works with an older model may lack generation permissions or be affected by account, regional, quota or policy restrictions. A connection test does not establish generation access. Verify with the provider before retrying.

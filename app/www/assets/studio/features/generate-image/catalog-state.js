@@ -28,9 +28,15 @@ export function modelLabel(model) {
   return editOnly ? `${name} · ${t('generateImage.operationEdit')}` : name;
 }
 
+// Both planning and generation use the working form's selector; no inference from the prompt.
+export function selectedImageRoute(catalogModel, customProvider, freeformModel) {
+  return customProvider ? `custom:${customProvider.id}`
+    : catalogModel ? routeModelValue(catalogModel) : (freeformModel || '').trim();
+}
+
 export function routeModelValue(model) {
-  const aliases = Array.isArray(model?.aliases) ? model.aliases.filter(Boolean) : [];
-  return aliases[0] || model?.id || '';
+  // The selection is the displayed provider/model pair, not a mutable gateway alias.
+  return model?.provider_id && model?.provider_model ? `${model.provider_id}::${model.provider_model}` : '';
 }
 
 export function catalogProviderValue(providerId) {

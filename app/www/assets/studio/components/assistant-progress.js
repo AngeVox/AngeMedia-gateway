@@ -10,7 +10,7 @@ export function assistantProgress(events, run, expanded = false) {
     el('ol', { class: 'assistant-chat-timeline' }, ...rows.map((row) => el('li', {}, row))));
   if (run) node.append(el('p', { class: 'assistant-chat-run-counts' },
     t('assistant.run.counts')
-      .replace('{model}', run.model_calls).replace('{maxModel}', run.max_model_calls)
-      .replace('{tools}', run.tool_calls).replace('{maxTools}', run.max_tool_calls)));
+      .replace('{model}', run.model_calls)
+      .replace('{tools}', run.tool_calls)));
   return node;
 }

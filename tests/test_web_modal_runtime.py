@@ -71,6 +71,42 @@ typed.value='CLEAN';typed.listeners.input();assert.equal(confirm.disabled,true);
 release();await pending;assert.equal(overlay.isConnected,false);
 """)
 
+    def test_server_preview_waits_for_response_and_submits_exact_preview_once(self):
+        self.run_case(r"""
+let releasePreview,releaseConfirm,previews=0,confirmed=0,revoked=0;
+const token={fixture:'immutable preview'};
+const overlay=doubleConfirmModal({...options,secondMessage:'Second stage',confirmText:'CLEAN',
+ loadPreview:()=>{previews++;return new Promise(resolve=>{releasePreview=resolve;});},
+ revokePreview:()=>{revoked++;},
+ onConfirm:({preview})=>{assert.equal(preview,token);confirmed++;return new Promise(resolve=>{releaseConfirm=resolve;});}
+});
+const next=controls(overlay)[1];const pendingPreview=next.listeners.click();
+await next.listeners.click();assert.equal(previews,1);assert.equal(confirmed,0);
+assert.equal(overlay.querySelector('input'),undefined);assert.equal(next.disabled,true);
+releasePreview(token);await pendingPreview;
+await next.listeners.click();assert.equal(previews,1);
+const typed=overlay.querySelector('input'),confirm=controls(overlay)[1];
+typed.value='wrong';typed.listeners.input();await confirm.listeners.click();assert.equal(confirmed,0);
+typed.value='CLEAN';typed.listeners.input();const pendingConfirm=confirm.listeners.click();
+await confirm.listeners.click();assert.equal(confirmed,1);assert.equal(confirm.disabled,true);
+releaseConfirm();await pendingConfirm;assert.equal(overlay.isConnected,false);assert.equal(revoked,0);
+""")
+
+    def test_closing_pending_preview_revokes_returned_ticket_without_confirmation(self):
+        self.run_case(r"""
+let release,confirmed=0;const revoked=[];
+const token={fixture:'late preview'};
+const overlay=doubleConfirmModal({...options,secondMessage:'Second stage',confirmText:'CLEAN',
+ loadPreview:()=>new Promise(resolve=>{release=resolve;}),
+ revokePreview:preview=>{revoked.push(preview);},
+ onConfirm:()=>{confirmed++;}
+});
+const [cancel,next]=controls(overlay);const pending=next.listeners.click();
+cancel.listeners.click();assert.equal(overlay.isConnected,false);
+release(token);await pending;
+assert.deepEqual(revoked,[token]);assert.equal(confirmed,0);assert.equal(overlay.querySelector('input'),undefined);
+""")
+
     def test_route_close_invalidates_pending_callback_without_reopening(self):
         self.run_case(r"""
 let release,active;
@@ -79,4 +115,47 @@ const pending=controls(overlay)[1].listeners.click();
 [...listeners.get('hashchange')].forEach(fn=>fn());
 assert.equal(overlay.isConnected,false);release();await pending;assert.equal(active,false);
 assert.equal(document.body.style.overflow,'clip');assert.equal(listeners.get('hashchange').size,0);
+""")
+
+
+    def test_rejected_ticket_cannot_be_reused_after_fresh_preview(self):
+        self.run_case(r"""
+Node.prototype.disabled=false; // Native HTMLButtonElement exposes a boolean property.
+let issued=0, sent=[], revoked=[];
+const overlay=doubleConfirmModal({...options, secondMessage:'Review',confirmText:'CLEAN',previewLabel:'Preview',
+ loadPreview:async()=>({id:++issued}), revokePreview:p=>revoked.push(p.id),
+ canPreviewAgain:e=>e.safe?.code==='cleanup_scope_changed',
+ onConfirm:async({preview})=>{sent.push(preview.id);throw {safe:{code:'cleanup_scope_changed',message:'Review a new preview.'}};}
+});
+await controls(overlay)[1].listeners.click();
+const oldInput=overlay.querySelector('input'),oldButton=controls(overlay)[1];
+oldInput.value='CLEAN';await oldButton.listeners.click();
+assert.equal(overlay.querySelector('input'),undefined);assert.equal(controls(overlay)[1].textContent,'Preview');
+assert.deepEqual(revoked,[1]);assert.deepEqual(sent,[1]);assert.equal(issued,1);
+await controls(overlay)[1].listeners.click();
+const freshInput=overlay.querySelector('input'),freshButton=controls(overlay)[1];
+assert.equal(issued,2);assert.equal(freshInput.value,'');assert.equal(freshButton.disabled,true);
+oldInput.value='CLEAN';await oldButton.listeners.click();await freshButton.listeners.click();
+assert.deepEqual(sent,[1]);freshInput.value='CLEAN';await freshButton.listeners.click();assert.deepEqual(sent,[1,2]);
+""")
+
+    def test_ambiguous_or_closed_submission_neither_replays_nor_revokes(self):
+        self.run_case(r"""
+for (const dismiss of [false,true]) {
+ let reject,confirmed=0,revoked=0,issued=0;
+ const overlay=doubleConfirmModal({...options,secondMessage:'Review',confirmText:'CLEAN',loadPreview:async()=>({id:++issued}),
+  revokePreview:()=>revoked++,canPreviewAgain:()=>false,
+  onConfirm:()=>{confirmed++;return new Promise((_,r)=>{reject=r;});}
+ });
+ await controls(overlay)[1].listeners.click();const typed=overlay.querySelector('input'),[cancel,submit]=controls(overlay);
+ typed.value='CLEAN';const pending=submit.listeners.click();await submit.listeners.click();
+ if(dismiss)cancel.listeners.click();reject(new Error('private transport detail'));await pending;
+ if(!dismiss){
+   assert.equal(overlay.querySelector('input'),undefined);assert.equal(controls(overlay).length,1);
+   assert.equal(controls(overlay)[0].textContent,'Close');
+   assert.ok(!walk(overlay,n=>n.role==='alert')[0].textContent.includes('private transport detail'));
+   await submit.listeners.click();controls(overlay)[0].listeners.click();
+ }
+ assert.equal(confirmed,1);assert.equal(revoked,0);assert.equal(issued,1);assert.equal(overlay.isConnected,false);
+}
 """)

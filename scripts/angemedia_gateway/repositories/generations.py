@@ -49,6 +49,13 @@ def record_generation(
                 "SELECT id,status FROM generations WHERE job_id=?", (job_id,)
             ).fetchone()
             if existing is not None:
+                if direct_result and status == 'running' and existing['status'] in {'completed','succeeded','success','done'}:
+                    # An old accepted-only history may have been prematurely finalized.
+                    # An authoritative refresh of its still-active job can correct it.
+                    connection.execute("UPDATE generations SET status='running',result_url='',remote_url='',"
+                                       "local_path='',raw_json=?,completed_at=NULL,updated_at=? WHERE id=? "
+                                       "AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND status='running')",
+                                       (sanitized_json(result), completed_at, existing['id'], job_id))
                 if direct_result and status in {'completed','succeeded','success','done','failed','error','cancelled','canceled'}:
                     # 原history_id只向终态推进；远端已完成的记录可补上首次保存的本地作品。
                     connection.execute('UPDATE generations SET status=?,result_url=?,remote_url=?,local_path=?,raw_json=?, '
@@ -73,7 +80,9 @@ def record_generation(
                     record_id, media_type, prompt, enhanced_prompt, model, status,
                     result_url, remote_url, local_path, task_id, job_id,
                     sanitized_json(stored_result), completed_at, completed_at,
-                    provider, request_model, input_mode, int(duration_ms or 0), started_at, completed_at,
+                    provider, request_model, input_mode, int(duration_ms or 0), started_at,
+                    (None if media_type == 'video' and direct_result and status not in
+                     {'completed','succeeded','success','done','failed','error','cancelled','canceled'} else completed_at),
                 ),
             )
         except sqlite3.IntegrityError:

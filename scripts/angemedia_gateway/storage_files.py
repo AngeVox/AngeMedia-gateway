@@ -14,6 +14,15 @@ def storage_parts(relative: str) -> tuple[str, ...]:
     return parts
 
 
+
+def internal_generated_parts(parts: tuple[str, ...]) -> bool:
+    """Private transient output names, including case/Win32 trailing-dot aliases."""
+    normalized = [part.rstrip(" .").casefold() for part in parts]
+    return bool(normalized and (".tmp" in normalized
+                or normalized[-1].endswith((".part", ".copying", ".tmp"))
+                or (normalized[-1].startswith("samefs_") and normalized[-1].endswith(".test"))))
+
+
 @contextmanager
 def _pin_windows_path(path: Path, *, directory: bool):
     # 拒绝重解析点，并持有拒绝共享删除的句柄，直到完成读取或相对父目录操作。

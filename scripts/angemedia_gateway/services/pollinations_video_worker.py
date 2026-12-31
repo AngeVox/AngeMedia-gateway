@@ -9,6 +9,7 @@ import sqlite3
 
 from .. import config as C
 from ..db.connection import db_transaction
+from .worker_claim import worker_claim_transaction
 from ..media_execution_scope import MediaExecutionRejected
 from ..pollinations_video import POLLINATIONS_VIDEO_MAX_ATTEMPTS
 from ..providers.errors import ProviderError, ProviderProtocolError
@@ -24,8 +25,12 @@ from ..repositories.jobs import StaleJobVersionError, claim_job_attempt, get_job
 from ..repositories.pollinations_video_receipts import receive_video, reserve_video_submit, video_receipt
 from .media_connection_binding import connection_binding
 from .pollinations_video_execution import PROVIDER, TARGET, pollinations_video_execution, validate_video_ownership
-from .pollinations_video_files import pollinations_video_file, temporary_video_file
+from .pollinations_video_files import (
+    discard_unregistered_download, place_unregistered_video, pollinations_video_file, temporary_video_file,
+)
 from .video_job_admission import parse_video_job_payload
+from ..video_container import InvalidVideoContainer
+from .video_file_proof import VideoFileChanged, prepare_video_file
 from .video_job_finalizer import ImportedVideoFinalization, finalize_imported_video
 from .video_polling import VideoPipelinePolicy
 
@@ -94,7 +99,7 @@ class PollinationsVideoWorker:
         return self._result(message, "scheduled")
 
     def _begin(self, message, job):
-        with db_transaction(immediate=True) as conn:
+        with worker_claim_transaction() as conn:
             current = get_job(job["id"], conn=conn)
             if (current is None or current["version"] != job["version"] or current["stage"] != message.stage
                 or current["status"] not in {"queued", "running"}):
@@ -191,33 +196,52 @@ class PollinationsVideoWorker:
             return self._schedule(conn, message, current, "asset_import" if complete else "video_poll",
                                   provider_status=observation.status, task_id=task_id, delay=delay)
 
-    def _import(self, message, job, request, receipt):
+    def _import(self, message, job, request, receipt, *, allow_retrieve=True):
         staged = pollinations_video_file(job["id"], staged=True)
         public = pollinations_video_file(job["id"])
+        downloaded = None
         with pollinations_video_execution(job, receipt, phase="followup") as scope:
             if not staged.is_file() and not public.is_file():
+                if not allow_retrieve:
+                    with db_transaction(immediate=True) as conn:
+                        current = validate_video_ownership(conn, job, receipt)
+                        return self._fail(conn, message, current, "pollinations_video_timeout", "local_timeout")
                 if not receipt["task_id"]:
                     raise ProviderProtocolError("Pollinations cached video is missing")
                 with temporary_video_file(job["id"]) as temporary:
                     asyncio.run(self.provider.retrieve(receipt["task_id"], temporary))
                     with db_transaction(immediate=True) as conn:
                         validate_video_ownership(conn, job, receipt)
-                        os.replace(temporary, staged)
-            scope.require_target(*TARGET, operation="followup")
-        with db_transaction(immediate=True) as conn:
-            current = validate_video_ownership(conn, job, receipt)
-            if staged.is_file():
-                os.replace(staged, public)
-            if not public.is_file():
-                raise ProviderProtocolError("Pollinations video is missing")
-            relative = public.relative_to(C.OUTPUT_DIR.resolve()).as_posix()
-            duration = max(0, int((self.now() - datetime.fromisoformat(job["started_at"])).total_seconds() * 1000))
-            finalize_imported_video(ImportedVideoFinalization(
-                job=current, job_id=job["id"], attempt=message.attempt, task_id=receipt["task_id"],
-                expected_version=job["version"], result={"local_path": str(public), "video_url": f"/generated/{relative}",
-                "localized": True, "status": "completed", "task_id": receipt["task_id"]},
-                duration_ms=duration, input_mode=request.mode,
-            ), conn=conn)
+                        downloaded = place_unregistered_video(conn, temporary, public)
+            elif staged.is_file():
+                # The final name is still private. Move before opening a pinned handle (Windows).
+                with db_transaction(immediate=True) as conn:
+                    validate_video_ownership(conn, job, receipt)
+                    place_unregistered_video(conn, staged, public)
+            try:
+                with prepare_video_file(public, job_id=job["id"]) as proof:
+                    relative = public.relative_to(C.OUTPUT_DIR.resolve()).as_posix()
+                    duration = max(0, int((self.now() - datetime.fromisoformat(job["started_at"])).total_seconds() * 1000))
+                    with db_transaction(immediate=True) as conn:
+                        # A grant, connection, or job may have changed while slow storage was read.
+                        scope.require_target(*TARGET, operation="followup")
+                        current = validate_video_ownership(conn, job, receipt)
+                        finalize_imported_video(ImportedVideoFinalization(
+                            job=current, job_id=job["id"], attempt=message.attempt, task_id=receipt["task_id"],
+                            expected_version=job["version"], result={"local_path": str(public), "video_url": f"/generated/{relative}",
+                            "localized": True, "status": "completed", "task_id": receipt["task_id"]},
+                            duration_ms=duration, input_mode=request.mode, video_proof=proof,
+                        ), conn=conn)
+            except VideoFileChanged:
+                # Do not delete bytes that may now belong to another operation.
+                raise
+            except InvalidVideoContainer:
+                if downloaded is not None:
+                    with db_transaction(immediate=True) as conn:
+                        scope.require_target(*TARGET, operation="followup")
+                        validate_video_ownership(conn, job, receipt)
+                        discard_unregistered_download(conn, public, downloaded)
+                raise
         return self._result(message, "succeeded")
 
     def _handle_error(self, message, job, receipt, error):
@@ -262,13 +286,16 @@ class PollinationsVideoWorker:
             try:
                 if message.stage == "video_submit":
                     return self._submit(message, job, request, receipt)
-                if self.policy.exhausted(attempt=message.attempt - 1, started_at=job["started_at"]):
+                expired = self.policy.exhausted(attempt=message.attempt - 1, started_at=job["started_at"])
+                if expired and message.stage == "video_poll":
                     with db_transaction(immediate=True) as conn:
                         current = validate_video_ownership(conn, job, receipt)
                         return self._fail(conn, message, current, "pollinations_video_timeout", "local_timeout")
                 if message.stage == "video_poll":
                     return self._poll(message, job, receipt)
-                return self._import(message, job, request, receipt)
+                # The remote deadline bounds polling and retrieval, not an already downloaded
+                # file's transactional publication. Recovery must not re-fetch after timeout.
+                return self._import(message, job, request, receipt, allow_retrieve=not expired)
             except sqlite3.Error:
                 # 领取成功即持久保存守护投递，数据库暂时繁忙后由同阶段继续。
                 return self._result(message, "recovery_pending")

@@ -6,9 +6,13 @@ import logging
 from pathlib import Path
 
 from ..assistant_async import settle_on_cancel
+from ..assistant_diagnostic_scope import DiagnosticApproval
+from ..assistant_model_selection import ModelSelection, selection_admission
 from ..assistant_run_access import RunAccess
 from ..repositories.assistant_runtime import AssistantRunRepository
+from .assistant_recovery_loop import poll_recovery
 from .assistant_run_supervisor import AssistantRunSupervisor, Runner
+from .assistant_web_search_execution import validate_query_for_admission
 
 LOGGER = logging.getLogger(__name__)
 
@@ -68,12 +72,9 @@ class AssistantRunService:
                 await self.supervisor.serve(self.stopping, interval_ms=self.recovery_interval_ms)
             else:
                 # 不调用引擎时仍维护已有运行的持久时限，不让过期状态停在排队/运行中。
-                while not self.stopping.is_set():
+                async def expire():
                     await settle_on_cancel(asyncio.to_thread(self.repository.expire_due))
-                    try:
-                        await asyncio.wait_for(self.stopping.wait(), self.recovery_interval_ms / 1000)
-                    except asyncio.TimeoutError:
-                        pass
+                await poll_recovery(expire, self.stopping, self.recovery_interval_ms / 1000)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -98,11 +99,34 @@ class AssistantRunService:
             except asyncio.TimeoutError:
                 pass
 
-    async def submit(self, session_id: str, request_key: str, message: str, *, access: RunAccess, language: str | None = None):
+    async def submit(self, session_id: str, request_key: str, message: str, *, access: RunAccess, language: str | None = None,
+                     web_search_query: str | None = None, diagnostic_approval: DiagnosticApproval | None = None,
+                     model_selection: ModelSelection | None = None):
+        selection_check = None
+        search_input = {}
+        if model_selection is not None:
+            if web_search_query is not None or diagnostic_approval is not None:
+                raise ValueError("Conflicting assistant turn scopes")
+            selection = ModelSelection.model_validate(model_selection, strict=True)
+            search_input['model_selection'] = selection.model_dump()
+            selection_check = await settle_on_cancel(asyncio.to_thread(
+                selection_admission, self.repository.db_path, selection))
+        if diagnostic_approval is not None:
+            if web_search_query is not None:
+                raise ValueError("Conflicting external tool scopes")
+            search_input["diagnostic_approval"] = DiagnosticApproval.model_validate(diagnostic_approval).model_dump()
+        if web_search_query is not None:
+            search_input["web_search_query"] = await settle_on_cancel(asyncio.to_thread(
+                validate_query_for_admission, self.repository.db_path, web_search_query))
+        def check_new(conn):
+            if self._admission_check is not None:
+                self._admission_check(conn)
+            if selection_check is not None:
+                selection_check(conn)
         availability = await self.availability()
         admission = await settle_on_cancel(asyncio.to_thread(self.repository.admit, session_id, request_key,
-            {"message": message, **({'language': language} if language else {})}, access=access, accept_new=availability["can_submit"], max_pending=self.max_pending,
-            admission_check=self._admission_check))
+            {"message": message, **({'language': language} if language else {}), **search_input}, access=access, accept_new=availability["can_submit"], max_pending=self.max_pending,
+            admission_check=check_new))
         snapshot = await self.inspect(admission.run["id"], access=access, limit=1)
         return {"created": admission.created, "run": snapshot["run"]}
 

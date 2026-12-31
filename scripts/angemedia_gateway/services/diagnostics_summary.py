@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 from contextlib import closing
+from stat import S_ISDIR
+from ipaddress import ip_address
+from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any
 
 from .. import config as C
 from ..version import __version__
 from ..db.connection import db_connect
+from ..helpers import now_iso
 from ..job_sanitizer import sanitize_error_text
 from ..queue.backend_factory import create_queue_backend
 from ..queue.diagnostics import queue_diagnostics
@@ -26,20 +30,42 @@ class DiagnosticsSummaryService:
         self.dashboard = dashboard or DashboardSummaryService()
 
     def summary(self) -> dict[str, Any]:
-        dashboard = self.dashboard.summary()
-        return self._summary(dashboard)
+        summary = self._summary(self.dashboard.summary())
+        summary["media"]["generated_url"] = self._generated_url_summary()
+        return summary
 
     def assistant_summary(self) -> dict[str, Any]:
         """保持诊断合同，同时避免为助手递归扫描媒体目录。"""
         return self._summary(self.dashboard.operational_summary())
 
-    def _summary(self, dashboard: dict[str, Any]) -> dict[str, Any]:
+    def assistant_queue_summary(self) -> dict[str, Any]:
         return {
-            "health": {"status": "ok"},
+            "queue": self._queue_summary(self.dashboard.queue_summary()),
+            "dispatches": self._dispatch_summary(),
+        }
+
+    def _summary(self, dashboard: dict[str, Any]) -> dict[str, Any]:
+        queue = self._queue_summary(dashboard.get("queue") or {})
+        database = self._database_summary()
+        media = self._media_summary()
+        passed = (
+            database["reachable"] is True
+            and (queue.get("backend") == "disabled" or queue.get("healthy") is True)
+            and all(item["is_directory"] is True for item in media.values())
+        )
+        return {
+            "health": {
+                "status": "ok" if passed else "degraded",
+                "scope": "local_configuration_and_connectivity",
+                "checked_at": now_iso(),
+                "worker_liveness_verified": False,
+                "media_write_verified": False,
+                "generation_verified": False,
+            },
             "runtime": self._runtime_summary(),
-            "queue": self._queue_summary(dashboard),
-            "database": self._database_summary(),
-            "media": self._media_summary(),
+            "queue": queue,
+            "database": database,
+            "media": media,
             "providers": self._provider_summary(),
             "recent_failed_jobs": dashboard.get("recent_failed_jobs", []),
             "dispatches": self._dispatch_summary(),
@@ -52,20 +78,28 @@ class DiagnosticsSummaryService:
             "version": __version__,
         }
 
-    def _queue_summary(self, dashboard: dict[str, Any]) -> dict[str, Any]:
+    def _queue_summary(self, queue_counts: dict[str, Any]) -> dict[str, Any]:
         try:
             settings = QueueSettings.from_env()
-            broker = queue_diagnostics(create_queue_backend(settings), settings)
+            if settings.enabled:
+                broker = queue_diagnostics(create_queue_backend(settings), settings)
+                scope = "broker_connection" if settings.backend == "celery" else "local_backend_configuration"
+            else:
+                broker = {**settings.safe_summary(), "healthy": None, "error_code": None}
+                scope = "disabled"
         except Exception:
             broker = {
-                "enabled": False,
+                "enabled": None,
                 "backend": "unavailable",
                 "healthy": False,
                 "error_code": "queue_diagnostics_unavailable",
             }
-        queue_counts = dashboard.get("queue", {}) if isinstance(dashboard, dict) else {}
+            scope = "unavailable"
         return {
             **broker,
+            "check_scope": scope,
+            "checked_at": now_iso(),
+            "worker_liveness_verified": False,
             "active_total": int(queue_counts.get("active_total") or 0),
             "status_counts": dict(queue_counts.get("status_counts") or {}),
             "kind_counts": dict(queue_counts.get("kind_counts") or {}),
@@ -85,13 +119,45 @@ class DiagnosticsSummaryService:
             "uploads": self._path_summary(C.UPLOAD_DIR),
         }
 
-    def _path_summary(self, value: Any) -> dict[str, bool]:
+    @staticmethod
+    def _generated_url_summary() -> dict[str, Any]:
+        # 仅回显可公开的地址前缀，不使用请求 Host，也不探测目标地址。
+        base = C.PUBLIC_BASE_URL
+        try:
+            url = urlsplit(base)
+            host = url.hostname
+            if (url.scheme not in {"http", "https"} or not host or url.username is not None
+                    or url.password is not None or "?" in base or "#" in base
+                    or any(char.isspace() or ord(char) < 32 for char in base)):
+                return {"prefix": None, "scope": "invalid"}
+            url.port  # 触发非法端口校验。
+        except ValueError:
+            return {"prefix": None, "scope": "invalid"}
+        host = host.rstrip(".")
+        local = host == "localhost" or host.endswith(".localhost")
+        try:
+            address = ip_address(host)
+            local = address.is_loopback or address.is_unspecified
+        except ValueError:
+            pass
+        return {"prefix": f"{base}/generated/", "scope": "local" if local else "configured"}
+
+    def _path_summary(self, value: Any) -> dict[str, bool | None]:
         path = Path(value)
-        exists = path.exists()
+        try:
+            is_directory = S_ISDIR(path.stat().st_mode)
+            exists = True
+        except (FileNotFoundError, NotADirectoryError):
+            exists = is_directory = False
+        except OSError:
+            exists = is_directory = None
         return {
             "configured": True,
             "exists": exists,
-            "writable": exists and path.is_dir(),
+            "is_directory": is_directory,
+            # 只做路径检查，不创建文件；目录存在不能证明挂载可写或有剩余容量。
+            "writable": False if is_directory is False else None,
+            "write_verified": False,
         }
 
     def _provider_summary(self) -> dict[str, Any]:

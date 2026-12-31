@@ -1,11 +1,11 @@
 """生成提案的费用与能力说明；目录声明不能冒充账户实测或免费额度。"""
 from __future__ import annotations
 
-from dataclasses import asdict
+from ..providers.catalog.immutability import to_plain
 
 from ..assistant import assistant_allow_agnes, assistant_allow_paid, assistant_enabled
 from ..job_submission import submission_intent_hash
-from ..providers.catalog.loader import load_provider_catalog
+from ..providers.catalog.snapshot import get_catalog
 from ..providers.catalog.policy import policy_api_response
 from ..providers.runtime_config import resolve_live_provider_runtime_config
 from ..repositories.settings import builtin_provider_enabled, get_custom_provider
@@ -14,7 +14,7 @@ from .assistant_action_connections import connection_binding, needs_reference_re
 
 
 def action_policy(arguments, references, *, catalog=None):
-    catalog = catalog or load_provider_catalog()
+    catalog = catalog or get_catalog()
     payload = arguments['payload']; route = payload.get('route', {})
     if arguments['kind'] == 'video':
         targets = [(arguments['provider'], arguments['model'])]
@@ -43,7 +43,7 @@ def action_policy(arguments, references, *, catalog=None):
             runtime = resolve_live_provider_runtime_config(provider_id)
             enabled = builtin_provider_enabled(provider_id)
             credentials = bool(runtime.api_key) or bool(provider and not provider.requires_key)
-            facts = {'endpoint': runtime.base_url, 'model': asdict(model) if model else None}
+            facts = {'endpoint': runtime.base_url, 'model': to_plain(model) if model else None}
             connection = connection_binding(provider_id, runtime=runtime)
             policy = policy_api_response(model.policy if model and model.policy else provider.policy if provider else None)
         if not enabled: blocked.append('provider_disabled')

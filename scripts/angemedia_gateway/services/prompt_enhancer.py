@@ -7,6 +7,7 @@ from typing import Any
 from ..routing import infer_media_type
 from ..schemas import EnhanceRequest
 from ..security import redact_secret_text
+from .prompt_constraints import CreativeConstraints, MAX_MODEL_INPUT, QUOTES, clean_draft
 
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 DATA_URL_RE = re.compile(r"data:[A-Za-z0-9.+/-]+;base64,[A-Za-z0-9+/=_-]+", re.I)
@@ -14,13 +15,6 @@ LOCAL_PATH_RE = re.compile(r"\b[A-Za-z]:\\[^\s,;，。]+")
 REQUEST_HASH_RE = re.compile(r"\brequest_hash\b\s*[:=]\s*[A-Za-z0-9_.:-]+", re.I)
 AUTH_RE = re.compile(r"\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9_.-]+", re.I)
 PROVIDER_RAW_RE = re.compile(r"\bprovider[_ -]?raw[_ -]?body\b", re.I)
-
-DETAIL_HINTS = (
-    "窗台", "热茶", "下午", "阳光", "房间", "温暖", "安静", "构图", "光影", "色彩",
-    "背景", "材质", "细节", "镜头", "景深", "close-up", "composition", "lighting",
-    "background", "warm afternoon", "by the window",
-)
-REQUEST_WORDS = ("帮我", "生成", "画", "做一张", "create", "make", "draw")
 
 ZH_TO_EN_PHRASES: tuple[tuple[str, str], ...] = (
     ("赛博朋克城市夜景", "a cyberpunk city at night"),
@@ -60,6 +54,7 @@ ZH_TO_EN_PHRASES: tuple[tuple[str, str], ...] = (
     ("下午阳光", "warm afternoon sunlight"),
     ("午后阳光", "warm afternoon sunlight"),
     ("阳光", "sunlight"),
+    ("晒太阳", "basking in sunlight"),
     ("柔软", "soft"),
     ("木质地板", "wooden floor"),
     ("绿植", "green plants"),
@@ -82,8 +77,13 @@ def _sanitize_text(value: str) -> str:
     return " ".join(text.split())
 
 
+def english_directions(text: str) -> bool:
+    outside = QUOTES.sub(" ", text)
+    return bool(re.search(r"[A-Za-z]", outside)) and not CJK_RE.search(outside)
+
+
 def _source_language(prompt: str) -> str:
-    return "zh" if CJK_RE.search(prompt) else "en"
+    return "zh" if CJK_RE.search(prompt) and not english_directions(prompt) else "en"
 
 
 def _display_language(req: EnhanceRequest, source_language: str) -> str:
@@ -92,130 +92,72 @@ def _display_language(req: EnhanceRequest, source_language: str) -> str:
     return "zh" if source_language == "zh" else "en"
 
 
-def _is_detailed(prompt: str, source_language: str, strength: str) -> bool:
-    if strength == "light":
-        return True
-    if source_language == "en" and (len(prompt) >= 28 or "," in prompt):
-        return True
-    detail_score = sum(1 for word in DETAIL_HINTS if word.lower() in prompt.lower())
-    punctuation_score = sum(prompt.count(mark) for mark in ("，", "。", ",", ";", "；"))
-    if detail_score >= 3:
-        return True
-    if len(prompt) >= 42 and detail_score >= 2:
-        return True
-    if punctuation_score >= 2 and detail_score >= 2:
-        return True
-    return False
+_GLOSSARY = dict(ZH_TO_EN_PHRASES)
+# Command prefixes are not visual content; strip only known complete request
+# forms. Bare “只” (only) and meaningful punctuation are never discarded.
+_REQUEST_PREFIX = re.compile(r"^(?:帮我)?(?:生成|做|画)(?:一张|一段)?\s*")
 
 
-def _english_base(prompt: str, source_language: str) -> str:
-    if source_language == "en":
-        return prompt.strip().rstrip(".")
-    matches: list[str] = []
-    for zh, en in ZH_TO_EN_PHRASES:
-        if zh in prompt and en not in matches:
-            matches.append(en)
-    if not matches:
-        return "the subject described by the user"
-    compact: list[str] = []
-    for phrase in matches:
-        lower = phrase.lower()
-        if any(lower == existing.lower() or lower in existing.lower() for existing in compact):
-            continue
-        compact = [existing for existing in compact if existing.lower() not in lower]
-        compact.append(phrase)
-    return ", ".join(compact)
-
-
-def _english_prompt(base: str, *, media_type: str, mode: str, style: str | None) -> str:
-    clean_base = base.strip().rstrip(".,")
-    if media_type == "video":
-        if mode == "expand":
-            return (
-                f"{clean_base}, smooth natural motion, a clear action arc, stable camera, "
-                "continuous scene, soft natural light, concise realistic shot"
-            )
-        return (
-            f"{clean_base}, preserve the original action and setting, smooth motion, stable camera, "
-            "natural continuity, gentle room light"
-        )
-    style_prefix = f"{style.strip()}, " if style and style.strip() else ""
-    if mode == "expand":
-        return (
-            f"{style_prefix}{clean_base}, clear subject, balanced composition, natural light, "
-            "clean background, coherent details, high quality image prompt"
-        )
-    return (
-        f"{style_prefix}{clean_base}, clear subject, balanced composition, natural lighting, "
-        "coherent details, preserve the original mood"
-    )
-
-
-def _zh_display(original: str, *, media_type: str, mode: str) -> str:
-    if media_type == "video":
-        if mode == "expand":
-            return f"{original}，动作连贯自然，镜头稳定，场景连续，光线自然。"
-        return f"{original}。已保留原始动作和场景，只整理为更适合视频模型理解的描述。"
-    if mode == "expand":
-        return f"{original}，主体清晰，构图完整，光影自然，背景干净，细节协调。"
-    return f"{original}。已保留原始主体、场景和氛围，只整理语序并增强模型可读性。"
-
-
-def _en_display(model_prompt_en: str, *, mode: str) -> str:
-    prefix = "Expanded prompt" if mode == "expand" else "Polished prompt"
-    return f"{prefix}: {model_prompt_en}"
-
-
-def _notes_zh(media_type: str, mode: str) -> list[str]:
-    if mode == "expand" and media_type == "video":
-        return ["已补充轻量动作、镜头稳定性和场景连续性。", "英文提示词可直接发送给视频模型。"]
-    if mode == "expand":
-        return ["已补充主体、构图、光影和画面质量描述。", "英文提示词可直接发送给图片模型。"]
-    if media_type == "video":
-        return ["已保留原始动作和场景，仅整理为更清晰的视频模型描述。", "未添加复杂长剧情或无关风格。"]
-    return ["已保留原始主体、场景和氛围，仅做语序整理和模型友好化。", "未添加无关主体、时代或风格。"]
-
-
-def _notes_en(media_type: str, mode: str) -> list[str]:
-    if mode == "expand" and media_type == "video":
-        return ["Added light motion, stable-camera, and scene-continuity details.", "The English prompt is ready for video models."]
-    if mode == "expand":
-        return ["Added subject clarity, composition, lighting, and image-quality details.", "The English prompt is ready for image models."]
-    if media_type == "video":
-        return ["Preserved the original action and scene while making it clearer for video models.", "No unrelated long story or style was added."]
-    return ["Preserved the original subject, scene, and mood while polishing model readability.", "No unrelated subject, era, or style was added."]
-
-
-def _negative_prompt(req: EnhanceRequest, mode: str) -> str | None:
-    if req.negative_prompt:
-        return _sanitize_text(req.negative_prompt)[:300]
-    if mode == "expand":
-        return "watermark, low resolution, distorted anatomy, malformed text"
+def _local_gloss(original: str) -> str | None:
+    # The glossary isn't a translator. Only convert a complete known phrase,
+    # not a concatenation of nouns or partially understood clauses.
+    source = _REQUEST_PREFIX.sub("", original).strip()
+    if source in _GLOSSARY:
+        return _GLOSSARY[source]
+    # In an explicit drawing request, “画只猫” uses the classifier; it
+    # is not equivalent to the scope instruction “只画猫”.
+    if source.startswith("只") and source != original and "一" + source in _GLOSSARY:
+        return _GLOSSARY["一" + source]
+    # Independent comma-separated descriptions can be translated as whole
+    # phrases if every clause is recognized. Don't remove arbitrary connectors,
+    # punctuation, order, or unknown relations to assemble a noun list.
+    clauses = re.split(r"[,，]", source)
+    if len(clauses) > 1 and all(part.strip() in _GLOSSARY for part in clauses):
+        return ", ".join(_GLOSSARY[part.strip()] for part in clauses)
     return None
 
 
 def enhance_prompt(req: EnhanceRequest) -> dict[str, Any]:
-    original = _sanitize_text(req.prompt)
+    original = clean_draft(req.prompt, limit=MAX_MODEL_INPUT)
     source_language = _source_language(original)
     display_language = _display_language(req, source_language)
-    media_type = infer_media_type(original, req.media_type)
-    mode = "polish" if _is_detailed(original, source_language, req.strength) else "expand"
-    base = _english_base(original, source_language)
-    model_prompt_en = _english_prompt(base, media_type=media_type, mode=mode, style=req.style)
-    user_display_prompt_zh = _zh_display(original, media_type=media_type, mode=mode)
-    notes_zh = _notes_zh(media_type, mode)
-    user_display_prompt = user_display_prompt_zh if display_language == "zh" else _en_display(model_prompt_en, mode=mode)
-    notes = notes_zh if display_language == "zh" else _notes_en(media_type, mode)
+    media_type = ("video" if req.reference_context.operation.endswith("_video") else "image") if req.reference_context else infer_media_type(original, req.media_type)
+    constraints = CreativeConstraints.prepare(req.prompt, negative=req.negative_prompt, language=display_language)
+    translation = _local_gloss(original) if source_language == "zh" else None
+    # Keep the full brief when a language model is unavailable. A conservative
+    # fallback may be unchanged; it must not invent a camera move or a style.
+    candidate = translation or original
+    if constraints.has_literals:
+        candidate = original
+    safe_style = clean_draft(req.style, limit=200)
+    if safe_style and not constraints.blocked:
+        candidate += "\nRequested style: " + safe_style
+    candidate, can_apply, codes = constraints.resolve(candidate, use_model=False)
+    warnings = [constraints.notice(code) for code in codes]
+    if can_apply and source_language == "zh" and not translation:
+        warnings.append("未完整翻译，保留原文供核对；小助手可用时可继续润色。"
+                        if display_language == "zh" else
+                        "The full brief is retained because local translation is incomplete. Use a configured assistant to revise it.")
+    if can_apply and constraints.has_literals:
+        warnings.append(constraints.notice("review"))
+    mode = "translate" if translation and candidate != original else "no_change" if candidate == original else "polish"
+    # Retain the established local display field names even when the work
+    # prompt has to stay in the source language.
+    user_display_prompt_zh = original if source_language == "zh" and not safe_style else candidate
+    user_display_prompt = user_display_prompt_zh if display_language == "zh" else candidate
+    notes_zh = ["已保留原稿，未自动添加场景、运镜或负面限制。"] if mode == "no_change" else []
+    notes = notes_zh if display_language == "zh" else ["Kept the original; no scene, camera move or negative terms were invented."] if mode == "no_change" else []
     return {
+        "can_apply": can_apply,
         "mode": mode,
-        "changed": True,
+        "changed": can_apply and candidate != original,
         "user_display_prompt": user_display_prompt,
         "user_display_prompt_zh": user_display_prompt_zh,
-        "model_prompt_en": model_prompt_en,
-        "negative_prompt": _negative_prompt(req, mode),
+        "model_prompt_en": candidate,
+        "negative_prompt": constraints.negative_value(None),
         "notes": notes,
         "notes_zh": notes_zh,
-        "warnings": [],
+        "warnings": warnings,
         "input_summary": {
             "media_type": media_type,
             "source_language": source_language,

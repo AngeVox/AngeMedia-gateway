@@ -1,4 +1,6 @@
 import { api } from './api.js';
+import { clearAssistantStorage } from './lib/assistant-storage.js';
+import { clearCreationDrafts } from './lib/creation-drafts.js';
 
 let session = null;
 let sessionEpoch = 0;
@@ -97,6 +99,8 @@ export function captureSessionScope() {
 }
 
 export async function login(username, password) {
+  clearAssistantStorage();
+  clearCreationDrafts();
   const epoch = ++sessionEpoch;
   verification = null; verificationError = null;
   session = null;
@@ -221,6 +225,8 @@ export function requireSession() {
 }
 
 export function clearSession() {
+  clearAssistantStorage();
+  clearCreationDrafts();
   session = null;
   verification = null;
   verificationError = null;

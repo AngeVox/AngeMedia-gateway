@@ -1,273 +1,165 @@
-/* Theme variables and theme-specific readability overrides. */
+/* Studio's work surfaces. The accent identifies actions and selections, never a model or provider. */
 :root {
   color-scheme: dark;
-  --bg: #061122;
-  --bg-2: #08182f;
-  --top: rgba(4, 12, 25, 0.92);
-  --panel: rgba(12, 30, 58, 0.84);
-  --panel-2: rgba(15, 39, 75, 0.72);
-  --card: rgba(14, 34, 65, 0.76);
-  --glass: rgba(11, 26, 51, 0.66);
-  --line: rgba(112, 168, 255, 0.18);
-  --line-strong: rgba(45, 236, 211, 0.32);
-  --text: #eff7ff;
-  --muted: #91a8c8;
-  --soft: #5f7594;
-  --cyan: #2cefd4;
-  --blue: #387cff;
-  --violet: #7b5cff;
-  --green: #2ee6a6;
-  --gold: #ffd166;
-  --red: #ff5e7a;
-  --accent: var(--cyan);
-  --success: var(--green);
-  --warning: var(--gold);
-  --danger: var(--red);
-  --shadow: 0 24px 80px rgba(0, 0, 0, 0.34);
-  --max: 1500px;
-  --radius: 18px;
-  --radius-sm: 12px;
-  --radius-lg: 24px;
+  --bg: #111213;
+  --bg-2: #17191a;
+  --top: #151617;
+  --panel: #1b1c1d;
+  --panel-2: #222527;
+  --card: var(--panel);
+  --glass: var(--panel);
+  --line: #2b2e30;
+  --line-strong: #71787c;
+  --text: #d5d9db;
+  --heading: #e5e8e9;
+  --action: #b7d0c7;
+  --nav-group: #9ba2a6;
+  --muted: #adb2b5;
+  --soft: #969da1;
+  --accent: #91b9ac;
+  --accent-solid: #82aa9b;
+  --on-accent: #142820;
+  --accent-soft: #26342f;
+  --success: #a2c3a8;
+  --success-bg: #29372c;
+  --warning: #d7bf93;
+  --warning-bg: #383124;
+  --danger: #e9ada5;
+  --danger-bg: #392826;
+  --neutral-bg: #2a2d2f;
+  --media-mat: #101112;
+  --scrim: rgba(12, 14, 11, .64);
+  --shadow: 0 8px 26px rgba(0, 0, 0, .23);
+  --border: var(--line);
+  --surface: var(--panel);
+  --surface-alt: var(--panel-2);
+  --max: 1440px;
+  --ambient: none;
+  --primary-fill: var(--accent-solid);
+  --panel-frame: 0;
+  --button-radius: var(--radius-sm);
+  --metric-card-fill: transparent;
+  --inset: 20px;
+  --section-gap: 18px;
+  --rail-width: 196px;
+  --radius: 9px;
+  --radius-sm: 6px;
+  --radius-lg: 12px;
 }
 html[data-theme="light"] {
   color-scheme: light;
-  --accent: #057c72;
-  --success: #075e46;
-  --warning: #72500a;
-  --danger: #9a1f3a;
+  --bg: #e9ecea;
+  --bg-2: #e9ece9;
+  --top: #e3e7e4;
+  --panel: #f2f5f2;
+  --panel-2: #e7ece8;
+  --line: #d3dad5;
+  --line-strong: #7b8780;
+  --text: #303a35;
+  --heading: #23312a;
+  --action: #365e51;
+  --nav-group: #55645b;
+  --muted: #53615a;
+  --soft: #5e6a63;
+  --accent: #355f51;
+  --accent-solid: #355f51;
+  --on-accent: #f8faf7;
+  --accent-soft: #dce7e0;
+  --success: #3b6145;
+  --success-bg: #e0e9df;
+  --warning: #765721;
+  --warning-bg: #eee7d8;
+  --danger: #8c4740;
+  --danger-bg: #efe2df;
+  --neutral-bg: #dce3de;
+  --media-mat: #dce2df;
+  --scrim: rgba(37, 40, 33, .38);
+  --shadow: 0 8px 24px rgba(40, 44, 34, .12);
+}
+/* Optional classic look: the original wide navigation and navy/cyan family
+   of surfaces. Solid text colors, readable controls, and current behavior
+   are shared with the modern workbench. */
+html[data-layout="classic"] {
+  --bg: #071325;
+  --bg-2: #0b1d34;
+  --top: #091729;
+  --panel: #102642;
+  --panel-2: #163455;
+  --line: #294b70;
+  --line-strong: #6988aa;
+  --text: #e0effd;
+  --heading: #ebf6ff;
+  --muted: #b0c9e4;
+  --soft: #9bb4cf;
+  --action: #91e5dd;
+  --nav-group: #a0bed8;
+  --accent: #4fdbc9;
+  --accent-solid: #216f83;
+  --on-accent: #f6fcff;
+  --accent-soft: #173e54;
+  --success: #80e6b8;
+  --success-bg: #164837;
+  --warning: #f0cc82;
+  --warning-bg: #463a29;
+  --danger: #ffb2bd;
+  --danger-bg: #523043;
+  --neutral-bg: #1c4266;
+  --media-mat: #091a2e;
+  --radius: 16px;
+  --radius-sm: 11px;
+  --radius-lg: 20px;
+  --max: 1500px;
+  --ambient: radial-gradient(ellipse at 12% 2%, rgba(48,122,190,.17), transparent 45%),
+    radial-gradient(ellipse at 94% 8%, rgba(101,82,180,.13), transparent 48%);
+  --primary-fill: linear-gradient(135deg,#196c73,#2955a3);
+  --panel-frame: 1px solid var(--line);
+  --button-radius: 999px;
+  --metric-card-fill: linear-gradient(135deg,#163957,#142944);
+}
+html[data-layout="classic"][data-theme="light"] {
   --bg: #f4f6f8;
-  --bg-2: #eef2f5;
-  --top: rgba(249, 251, 253, 0.94);
-  --panel: rgba(255, 255, 255, 0.94);
-  --panel-2: rgba(244, 247, 250, 0.94);
-  --card: rgba(255, 255, 255, 0.95);
-  --glass: rgba(255, 255, 255, 0.88);
-  --line: rgba(78, 96, 122, 0.16);
-  --line-strong: rgba(0, 146, 138, 0.24);
-  --text: #10223d;
-  --muted: #526781;
-  --soft: #7890aa;
-  --shadow: 0 18px 46px rgba(47, 64, 86, 0.11);
+  --bg-2: #eef3f7;
+  --top: #f5f8fb;
+  --panel: #fcfdff;
+  --panel-2: #eef4fa;
+  --line: #d0dbe5;
+  --line-strong: #71859b;
+  --text: #17324e;
+  --heading: #10243d;
+  --muted: #405c77;
+  --soft: #526d88;
+  --action: #155e69;
+  --nav-group: #536e89;
+  --accent: #08756c;
+  --accent-solid: #176b73;
+  --on-accent: #f8fdff;
+  --accent-soft: #dcefeb;
+  --success: #075e46;
+  --success-bg: #ddf0e6;
+  --warning: #72500a;
+  --warning-bg: #f5eedb;
+  --danger: #9a1f3a;
+  --danger-bg: #f6e3e8;
+  --neutral-bg: #dae7f3;
+  --media-mat: #e5ecf4;
+  --ambient: none;
+  --primary-fill: linear-gradient(135deg,#176b70,#2d589f);
+  --metric-card-fill: linear-gradient(135deg,#fafdff,#edf4fb);
 }
-html[data-theme="light"] .top-action {
-  background: rgba(255, 255, 255, 0.86);
+html[data-theme="light"] body { background: var(--bg); }
+html[data-theme="light"] #content { background: transparent; }
+html[data-theme="light"][data-layout="classic"] #content { background: var(--bg-2); }
+html[data-theme="light"][data-layout="classic"] body.is-login #content { background: transparent; }
+html[data-theme="light"] .login-page { background: var(--bg-2); }
+html[data-theme="light"] .asset-thumb { background: var(--media-mat); }
+html[data-theme="light"] .asset-preview-fallback { color: var(--muted); }
+::selection { color: var(--on-accent); background: var(--accent-solid); }
+:where(button, input, a, summary, textarea, select, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
-html[data-theme="light"] .top-action-status { color: #086b62; }
-html[data-theme="light"] .top-action-globe {
-  border-color: rgba(0, 151, 139, 0.28);
-  background: rgba(21, 204, 181, 0.12);
-}
-html[data-theme="light"] .language-menu {
-  background: rgba(255, 255, 255, 0.98);
-  border-color: rgba(78, 96, 122, 0.16);
-}
-html[data-theme="light"] .language-option {
-  color: #36516f;
-}
-html[data-theme="light"] .language-option:hover,
-html[data-theme="light"] .language-option.active {
-  color: #057c72;
-  background: rgba(30, 190, 172, 0.13);
-}
-html[data-theme="light"] .sidebar-nav {
-  background: rgba(248, 250, 252, 0.84);
-}
-html[data-theme="light"] #content {
-  background: rgba(246, 248, 250, 0.9);
-}
-html[data-theme="light"] .btn {
-  background: rgba(247, 251, 255, 0.78);
-}
-html[data-theme="light"] .btn-primary {
-  color: #f8fdff;
-  background: linear-gradient(135deg, #05998f, #245fdc);
-  box-shadow: 0 14px 30px rgba(31, 96, 190, 0.28);
-}
-html[data-theme="light"] .metric-card {
-  background: rgba(255, 255, 255, 0.94);
-}
-html[data-theme="light"] .field-label { color: #243b5a; }
-html[data-theme="light"] .control {
-  background: rgba(247, 251, 255, 0.84);
-}
-html[data-theme="light"] .meta-grid dd { color: #213b5e; }
-html[data-theme="light"] .state {
-  background: rgba(247, 249, 252, 0.72);
-}
-html[data-theme="light"] .disk-ring {
-  background:
-    radial-gradient(circle at center, #ffffff 0 54%, transparent 55%),
-    conic-gradient(var(--cyan) 0 32%, rgba(56, 124, 255, 0.42) 32% 52%, rgba(120, 151, 197, 0.18) 52% 100%);
-}
-html[data-theme="light"] .job-hint { color: #8a2438; }
-html[data-theme="light"] .form-error {
-  color: #8a2438;
-  background: rgba(255, 94, 122, 0.1);
-}
-html[data-theme="light"] .login-page {
-  background: linear-gradient(180deg, #f3f6f9, #ffffff);
-}
-html[data-theme="light"] {
-  --text: #071a33;
-  --muted: #405875;
-  --soft: #5f7897;
-  --panel: rgba(255, 255, 255, 0.94);
-  --card: rgba(255, 255, 255, 0.95);
-  --glass: rgba(255, 255, 255, 0.88);
-}
-html[data-theme="light"] body {
-  background: linear-gradient(180deg, #f2f5f8, #ffffff);
-}
-html[data-theme="light"] .card-subtitle,
-html[data-theme="light"] .metric-meta,
-html[data-theme="light"] .field-help,
-html[data-theme="light"] .pager-info,
-html[data-theme="light"] .job-safe-message,
-html[data-theme="light"] .page-subtitle {
-  color: #415b7a;
-}
-html[data-theme="light"] .badge-success { color: #075e46; background: rgba(46, 190, 133, 0.18); border-color: rgba(16, 128, 92, 0.22); }
-html[data-theme="light"] .badge-info { color: #07526b; background: rgba(56, 189, 248, 0.18); border-color: rgba(12, 117, 150, 0.22); }
-html[data-theme="light"] .badge-warning { color: #72500a; background: rgba(255, 209, 102, 0.22); border-color: rgba(150, 103, 8, 0.24); }
-html[data-theme="light"] .badge-danger { color: #9a1f3a; background: rgba(255, 94, 122, 0.16); border-color: rgba(190, 45, 75, 0.24); }
-html[data-theme="light"] .badge-muted { color: #3e5572; background: rgba(93, 126, 169, 0.12); border-color: rgba(62, 85, 114, 0.18); }
-html[data-theme="light"] .badge-violet { color: #493184; background: rgba(123, 92, 255, 0.15); border-color: rgba(88, 66, 182, 0.2); }
-html[data-theme="light"] .top-wip-badge {
-  color: #7a550c;
-  background: rgba(255, 209, 102, 0.2);
-}
-html[data-theme="light"] .top-action {
-  border-color: rgba(78, 96, 122, 0.16);
-  background: rgba(255, 255, 255, 0.9);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.34);
-}
-html[data-theme="light"] .top-action-icon {
-  border-color: rgba(0, 151, 139, 0.22);
-  background: rgba(30, 190, 172, 0.12);
-}
-html[data-theme="light"] .job-card.failed {
-  background: rgba(255, 255, 255, 0.92);
-  border-color: rgba(228, 95, 123, 0.28);
-}
-html[data-theme="light"] .job-diagnostic-summary .job-hint,
-html[data-theme="light"] .job-hint {
-  color: #8a2039;
-}
-html[data-theme="light"] .job-detail-line,
-html[data-theme="light"] .diagnostic-card,
-html[data-theme="light"] .error-row,
-html[data-theme="light"] .provider-row {
-  color: #09213d;
-  background: rgba(248, 250, 252, 0.84);
-}
-html[data-theme="light"] .job-diagnostics .job-detail-line {
-  color: #0b2442;
-  border-color: rgba(86, 120, 160, 0.24);
-  background: rgba(255, 255, 255, 0.94);
-}
-html[data-theme="light"] .asset-card,
-html[data-theme="light"] .provider-card,
-html[data-theme="light"] .key-card,
-html[data-theme="light"] .job-card,
-html[data-theme="light"] .panel,
-html[data-theme="light"] .metric-card {
-  border-color: rgba(78, 96, 122, 0.16);
-  background-color: rgba(255, 255, 255, 0.92);
-}
-html[data-theme="light"] .asset-kind-badge {
-  color: #07526b;
-  background: rgba(182, 229, 247, 0.82);
-  border-color: rgba(12, 117, 150, 0.22);
-  box-shadow: 0 6px 14px rgba(49, 94, 160, 0.12);
-}
-html[data-theme="light"] .asset-source-badge {
-  color: #3e5572;
-  background: rgba(239, 244, 250, 0.86);
-  border-color: rgba(62, 85, 114, 0.18);
-  box-shadow: 0 6px 14px rgba(49, 94, 160, 0.1);
-}
-html[data-theme="light"] .asset-thumb {
-  background:
-    linear-gradient(145deg, rgba(56, 124, 255, 0.08), transparent 48%),
-    #edf2f7;
-}
-html[data-theme="light"] .asset-preview-fallback {
-  color: #506987;
-}
-html[data-theme="light"] .asset-job-strip {
-  color: #0b2442;
-  border-color: rgba(78, 96, 122, 0.18);
-  background: rgba(247, 250, 253, 0.96);
-}
-html[data-theme="light"] .asset-job-meta .eyebrow {
-  color: #087d77;
-}
-html[data-theme="light"] .asset-job-meta strong {
-  color: #0b2442;
-}
-html[data-theme="light"] .meta-grid dt,
-html[data-theme="light"] .kv b {
-  color: #506987;
-}
-html[data-theme="light"] .meta-grid dd,
-html[data-theme="light"] .kv span,
-html[data-theme="light"] .provider-compact-meta,
-html[data-theme="light"] .asset-card .card-subtitle,
-html[data-theme="light"] .key-card .card-subtitle {
-  color: #183856;
-}
-html[data-theme="light"] .btn-secondary,
-html[data-theme="light"] .btn-sm {
-  color: #0b2442;
-  border-color: rgba(78, 96, 122, 0.18);
-  background: rgba(255, 255, 255, 0.86);
-}
-html[data-theme="light"] .btn-danger {
-  color: #a51f3c;
-  background: rgba(255, 94, 122, 0.08);
-  border-color: rgba(196, 55, 83, 0.28);
-}
-html[data-theme="light"] .nav-item,
-html[data-theme="light"] .segmented button,
-html[data-theme="light"] .toggle,
-html[data-theme="light"] .queue-cell span,
-html[data-theme="light"] .asset-toolbar,
-html[data-theme="light"] .jobs-toolbar,
-html[data-theme="light"] .keys-toolbar {
-  color: #334f70;
-}
-html[data-theme="light"] .nav-item.active,
-html[data-theme="light"] .nav-item:hover {
-  color: #057c72;
-}
-html[data-theme="light"] .control,
-html[data-theme="light"] .compact-select,
-html[data-theme="light"] .top-action-native-select {
-  color: #09213d;
-}
-html[data-theme="light"] .control::placeholder,
-html[data-theme="light"] textarea::placeholder,
-html[data-theme="light"] input::placeholder {
-  color: #637d99;
-}
-html[data-theme="light"] .metric-label,
-html[data-theme="light"] .field-label,
-html[data-theme="light"] .kv b {
-  color: #27425f;
-}
-html[data-theme="light"] .state-title,
-html[data-theme="light"] .queue-cell b,
-html[data-theme="light"] .card-title,
-html[data-theme="light"] .page-heading,
-html[data-theme="light"] .panel-header h2 {
-  color: #071a33;
-}
-html[data-theme="light"] .queue-box,
-html[data-theme="light"] .preview-box {
-  background: rgba(255, 255, 255, 0.82);
-}
-html[data-theme="light"] .metric-blue,
-html[data-theme="light"] .metric-violet,
-html[data-theme="light"] .metric-gold {
-  background: rgba(255, 255, 255, 0.94);
+@media (forced-colors: active) {
+  :where(button, input, a, summary, textarea, select, [tabindex]):focus-visible {
+    outline-color: Highlight;
+  }
 }

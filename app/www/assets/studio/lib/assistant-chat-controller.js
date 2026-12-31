@@ -1,30 +1,61 @@
 import { assistantStorage } from './assistant-storage.js';
 import { isTerminalRun, observeRun } from './assistant-run-observer.js';
 import { createRequestKey } from './request-key.js';
+import { modelSelectionSnapshot } from './assistant-model-selection.js';
 
 const BASE = '/admin/assistant';
 
+// Creating a conversation precedes run admission. Never copy an as-yet
+// unvalidated search query into the server's long-lived conversation title.
+// Recompute this for recovered intents too, rather than reusing old cached titles.
+function initialConversationTitle({ message, webSearchQuery, language }) {
+  return webSearchQuery === undefined ? message.slice(0, 80)
+    : language === 'zh' ? '新建对话' : 'New chat';
+}
+
 // 只管理界面状态与HTTP意图；运行、权限和工具编排仍由服务端拥有。
 export class AssistantChatController {
-  constructor(api, storage, onChange, language) {
+  constructor(api, storage, onChange, language, isCurrent = () => true) {
     this.api = api; this.storage = storage; this.onChange = onChange;
-    this.language = language;
+    this.language = language; this.isCurrent = isCurrent;
     this.epoch = 0; this.closed = false;
     this.state = { owner: '', session: null, messages: [], sessions: [], legacy: [], legacyMode: false,
       run: null, events: [], pending: null, loading: true, submitting: false, disconnected: false,
-      error: null, runtime: { can_submit: false, state: 'loading' }, knowledge: [], hasOlder: false };
+      error: null, runtime: { can_submit: false, state: 'loading' }, webSearchAvailable: false, knowledge: null, hasOlder: false };
   }
-  emit() { if (!this.closed) this.onChange(this.state); }
-  alive(epoch) { return !this.closed && epoch === this.epoch; }
+  emit() { if (!this.closed && this.isCurrent()) this.onChange(this.state); }
+  alive(epoch) { return !this.closed && this.isCurrent() && epoch === this.epoch; }
   detach() { this.eventReader?.abort(); this.eventReader = null; this.epoch += 1; }
-  remember() { this.store?.write({ sessionId: this.state.session?.id, pending: this.state.pending }); }
+  remember() { if (this.isCurrent()) this.store?.write({ sessionId: this.state.session?.id, pending: this.state.pending }); }
+  restoreDraft() {
+    const text = this.state.legacyMode ? '' : this.store?.draft(this.state.session?.id);
+    this.state.rejectedDraft = text || '';
+  }
+  editDraft(text) {
+    // Both ordinary unsent drafts and corrected rejected drafts belong only to
+    // the current tab/conversation. Draft text never carries a one-turn grant.
+    if (this.store && this.isCurrent() && !this.closed && !this.state.legacyMode
+        && !this.state.loading && !this.state.pending && !this.state.submitting) {
+      this.store.editDraft(this.state.session?.id, text);
+    }
+  }
+  onSettlement(intent, sessionId, outcome, origin) {
+    // Another instance of the panel may have reopened while the original POST was in flight.
+    if (origin === this || this.closed || !this.isCurrent() || this.state.pending?.key !== intent.key) return;
+    this.state.pending = null;
+    this.state.messages = this.state.messages.filter((m) => m.id !== 'pending');
+    this.state.session = sessionId ? { ...this.state.session, id: sessionId } : null;
+    this.restoreDraft();
+    if (outcome.run) this.open(sessionId); // Read-only reattachment, never a new submit.
+    else { this.state.error = outcome.code; this.emit(); }
+  }
   fail(error) {
-    if (this.closed) return;
+    if (this.closed || !this.isCurrent()) return;
     if (error.status === 401) {
-      this.store?.clear(); this.detach();
+      this.store?.clear(); this.detach(); delete this.state.rejectedDraft;
       Object.assign(this.state, { messages: [], sessions: [], legacy: [], session: null, run: null, events: [], pending: null,
-        knowledge: [], owner: '', hasOlder: false, legacyMode: false, disconnected: false,
-        loading: false, submitting: false, runtime: { can_submit: false, state: 'authentication_expired' } });
+        knowledge: null, owner: '', hasOlder: false, legacyMode: false, disconnected: false,
+        loading: false, submitting: false, webSearchAvailable: false, runtime: { can_submit: false, state: 'authentication_expired' } });
     }
     this.state.error = error.status === 401 ? 'authentication_expired' : error.safe?.code || 'connection_error';
     this.emit();
@@ -33,31 +64,45 @@ export class AssistantChatController {
     const [sessions, legacy] = await Promise.all([
       this.api.get(`${BASE}/conversations?limit=100`), this.api.get(`${BASE}/sessions?limit=30&offset=0`),
     ]);
-    if (this.closed) return;
+    if (this.closed || !this.isCurrent()) return;
     this.state.sessions = sessions.items || []; this.state.legacy = legacy.items || [];
   }
+  async webSearchStatus() {
+    try {
+      const result = await this.api.get(`${BASE}/web-search/status`);
+      return result?.enabled === true;
+    } catch (error) {
+      if (error.status === 401) throw error;
+      return false;
+    }
+  }
   async refreshRuntime() {
-    try { const runtime = await this.api.get(`${BASE}/runtime`); if (!this.closed) { this.state.runtime = runtime; this.emit(); } }
-    catch (error) { this.fail(error); }
+    try {
+      const runtime = await this.api.get(`${BASE}/runtime`);
+      const webSearchAvailable = await this.webSearchStatus();
+      if (!this.closed) { Object.assign(this.state, { runtime, webSearchAvailable }); this.emit(); }
+    } catch (error) { this.fail(error); }
   }
   async init() {
     try {
       const principal = await this.api.get('/admin/me');
-      if (this.closed) return;
+      if (this.closed || !this.isCurrent()) return;
       this.state.owner = principal.username;
       this.store = assistantStorage(this.storage, principal.username);
-      const remembered = this.store.read();
+      this.unsubscribe = this.store.subscribe((...args) => this.onSettlement(...args));
       await this.refreshLists();
       this.state.runtime = await this.api.get(`${BASE}/runtime`);
-      if (this.closed) return;
+      this.state.webSearchAvailable = await this.webSearchStatus();
+      if (this.closed || !this.isCurrent()) return;
+      const remembered = this.store.read(); // May have settled while loading runtime/history.
       this.state.pending = remembered.pending || null;
       if (remembered.pending) {
         // 请求响应丢失时保留原始键，交给明确的重试操作；不自动制造新请求。
-        this.state.session = { id: remembered.pending.sessionId, title: remembered.pending.message.slice(0, 80) };
+        this.state.session = { id: remembered.pending.sessionId, title: initialConversationTitle(remembered.pending) };
         this.state.messages = [{ id: 'pending', role: 'user', content: remembered.pending.message }];
       } else if (remembered.sessionId && this.state.sessions.some((s) => s.id === remembered.sessionId)) {
         await this.open(remembered.sessionId);
-      }
+      } else if (!remembered.sessionId) this.restoreDraft();
       this.state.loading = false; this.emit();
     } catch (error) { this.state.loading = false; this.fail(error); }
   }
@@ -68,12 +113,12 @@ export class AssistantChatController {
   async open(id, legacyMode = false) {
     if (this.state.pending || this.state.submitting) return;
     this.detach(); const epoch = this.epoch;
-    Object.assign(this.state, { loading: true, error: null, session: null, messages: [], events: [], run: null, legacyMode, knowledge: [], hasOlder: false }); this.emit();
+    Object.assign(this.state, { loading: true, error: null, session: null, messages: [], events: [], run: null, legacyMode, knowledge: null, hasOlder: false }); this.emit();
     try {
       const detail = await this.api.get(`${BASE}/${legacyMode ? 'sessions' : 'conversations'}/${encodeURIComponent(id)}`);
       if (!this.alive(epoch)) return;
       Object.assign(this.state, { session: detail.session, messages: detail.messages || [], hasOlder: !!detail.has_older, before: detail.before });
-      this.remember();
+      this.restoreDraft(); this.remember();
       if (!legacyMode) {
         const { run } = await this.api.get(`${BASE}/conversations/${id}/activity`);
         if (!this.alive(epoch)) return;
@@ -86,13 +131,20 @@ export class AssistantChatController {
     if (this.state.loading || this.state.pending || this.state.submitting) return;
     this.detach();
     Object.assign(this.state, { session: null, messages: [], run: null, events: [], error: null, legacyMode: false,
-      knowledge: [], loading: false, hasOlder: false, disconnected: false });
-    this.remember(); this.emit();
+      knowledge: null, loading: false, hasOlder: false, disconnected: false });
+    this.store?.editDraft(null, ''); this.restoreDraft(); this.remember(); this.emit();
   }
   applyRun(run) {
     this.state.run = run;
-    if (run.answer && !this.state.messages.some((m) => m.id === run.assistant_message_id)) {
-      this.state.messages.push({ id: run.assistant_message_id, role: 'assistant', content: run.answer });
+    if (run.answer) {
+      let message = this.state.messages.find(item => item.id === run.assistant_message_id);
+      if (!message) {
+        message = { id: run.assistant_message_id, role: 'assistant', content: run.answer };
+        this.state.messages.push(message);
+      }
+      if (run.output?.web_search) message.web_search = run.output.web_search;
+      if (run.output?.search_interpretation) message.search_interpretation = run.output.search_interpretation;
+      if (run.output?.business_observation) message.business_observation = run.output.business_observation;
     }
     this.emit();
   }
@@ -125,41 +177,68 @@ export class AssistantChatController {
       await this.refreshLists(); this.emit();
     } catch (error) { if (this.alive(epoch) && !eventReader.signal.aborted) { this.state.disconnected = true; this.fail(error); } }
   }
-  async submit(message) {
-    if (this.closed || this.state.loading || this.state.submitting || this.state.pending || this.state.legacyMode
+  async submit(message, { webSearchQuery, modelSelection, modelSelectionLabel } = {}) {
+    if (this.closed || !this.isCurrent() || this.state.loading || this.state.submitting || this.state.pending || this.state.legacyMode
         || !this.state.runtime.can_submit || (this.state.run && !isTerminalRun(this.state.run))) return false;
     message = message.trim();
     if (!message || message.length > 8000) return false;
+    if (modelSelection !== undefined) {
+      if (webSearchQuery !== undefined) return false;
+      modelSelection = modelSelectionSnapshot(modelSelection);
+      if (!modelSelection) return false;
+      modelSelectionLabel = typeof modelSelectionLabel === 'string' && modelSelectionLabel.length <= 800
+        ? modelSelectionLabel : modelSelection.catalog_id;
+    }
+    if (webSearchQuery !== undefined) {
+      if (!this.state.webSearchAvailable || typeof webSearchQuery !== 'string') return false;
+      webSearchQuery = webSearchQuery.trim();
+      if (!webSearchQuery || webSearchQuery.length > 300) return false;
+    }
     const key = createRequestKey(), sessionId = this.state.session?.id || createRequestKey();
+    this.store?.editDraft(this.state.session?.id, '');
     this.detach(); this.state.run = null; this.state.events = []; this.state.disconnected = false;
-    this.state.pending = { key, sessionId, message, create: !this.state.session, title: message.slice(0, 80), language: this.language };
+    this.state.pending = { key, sessionId, message, create: !this.state.session, title: initialConversationTitle({ message, webSearchQuery, language: this.language }), language: this.language,
+      ...(webSearchQuery === undefined ? {} : { webSearchQuery }),
+      ...(modelSelection === undefined ? {} : { modelSelection, modelSelectionLabel }) };
     this.state.messages.push({ id: 'pending', role: 'user', content: message });
-    this.remember(); await this.retry(); return true;
+    this.remember(); return this.retry();
   }
   async retry() {
-    if (this.state.submitting) return;
+    if (this.closed || !this.isCurrent() || this.state.submitting) return;
     const pending = this.state.pending;
     if (!pending) { if (this.state.run) this.follow(this.state.run.id); return; }
+    const stillPending = () => !this.closed && this.isCurrent() && this.state.pending?.key === pending.key && this.store?.read().pending?.key === pending.key;
     this.state.submitting = true; this.state.error = null; this.emit();
     try {
-      await this.verifyOwner(); if (this.closed) return;
+      await this.verifyOwner(); if (!stillPending()) return false;
       if (pending.create) {
-        const { session } = await this.api.post(`${BASE}/conversations`, { request_key: pending.sessionId, title: pending.title });
-        if (this.closed) return;
+        const { session } = await this.api.post(`${BASE}/conversations`, { request_key: pending.sessionId, title: initialConversationTitle(pending) });
+        if (!stillPending()) return false;
         this.state.session = session; this.remember();
       }
       const { run } = await this.api.post(`${BASE}/conversations/${pending.sessionId}/runs`, { request_key: pending.key, message: pending.message,
-        ...(pending.language ? { language: pending.language } : {}) });
+        ...(pending.language ? { language: pending.language } : {}),
+        ...(pending.webSearchQuery === undefined ? {} : { web_search_query: pending.webSearchQuery }),
+        ...(pending.modelSelection === undefined ? {} : { model_selection: pending.modelSelection }) });
       // 关闭期间得到确认仍要清除待提交文本；重新打开只读服务端运行。
-      this.state.pending = null; this.remember();
-      if (this.closed) return;
+      if (!this.isCurrent() || !this.store.settle(pending, pending.sessionId, { run }, this)) return false;
+      this.state.pending = null;
+      if (this.closed || !this.isCurrent()) return;
       this.state.messages = this.state.messages.map((m) => m.id === 'pending' ? { ...m, id: run.user_message_id } : m);
-      this.applyRun(run); this.follow(run.id); await this.refreshLists();
+      this.applyRun(run); this.follow(run.id);
+      try { await this.refreshLists(); } catch (error) { this.fail(error); }
+      return true;
     } catch (error) {
-      if (error.status >= 400 && error.status < 500 && error.status !== 429 && error.status !== 401) {
-        this.state.pending = null; this.remember();
+      if (!this.isCurrent()) return false;
+      if (error.status >= 400 && error.status < 500 && ![401, 408, 429].includes(error.status)) {
+        const draft = !['session_context_changed', 'studio_upgrade_required'].includes(error.safe?.code) ? pending.message : '';
+        const outcome = { draft, code: error.safe?.code || 'connection_error' };
+        if (!this.store.settle(pending, this.state.session?.id || null, outcome, this)) return false;
+        this.state.messages = this.state.messages.filter((message) => message.id !== 'pending');
+        this.state.pending = null; this.restoreDraft();
       }
       this.fail(error);
+      return Boolean(this.state.pending);
     } finally { this.state.submitting = false; this.emit(); }
   }
   async cancel() {
@@ -196,16 +275,23 @@ export class AssistantChatController {
   }
   async remove(id) {
     if (this.state.pending || this.state.submitting) return;
-    try { await this.api.delete(`${BASE}/conversations/${id}`); if (this.closed) return;
-      if (this.state.session?.id === id) this.fresh(); await this.refreshLists(); this.emit();
+    try { await this.api.delete(`${BASE}/conversations/${id}`); if (this.closed || !this.isCurrent()) return;
+      this.store?.editDraft(id, ''); if (this.state.session?.id === id) this.fresh(); await this.refreshLists(); this.emit();
     } catch (error) { this.fail(error); }
   }
   async knowledge(query) {
-    if (!query.trim() || query.length > 500) return;
-    const epoch = this.epoch;
+    this.knowledgeRequest = (this.knowledgeRequest || 0) + 1;
+    const request = this.knowledgeRequest, epoch = this.epoch;
+    this.state.knowledge = null;
+    this.state.error = null;
+    if (!query.trim() || query.length > 500) { this.state.error = 'knowledgeQueryLength'; this.emit(); return; }
+    this.emit();
     try { const result = await this.api.get(`${BASE}/knowledge?query=${encodeURIComponent(query)}`);
-      if (this.alive(epoch)) { this.state.knowledge = result.items; this.emit(); }
-    } catch (error) { if (this.alive(epoch)) this.fail(error); }
+      if (this.alive(epoch) && request === this.knowledgeRequest) {
+        if (!Array.isArray(result?.items)) throw new Error('Unavailable knowledge response');
+        this.state.knowledge = result.items; this.emit();
+      }
+    } catch (error) { if (this.alive(epoch) && request === this.knowledgeRequest) this.fail(error); }
   }
-  close() { this.closed = true; this.detach(); }
+  close() { this.closed = true; this.unsubscribe?.(); this.detach(); }
 }

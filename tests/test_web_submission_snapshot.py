@@ -10,6 +10,22 @@ window.location={origin:'http://testserver'};
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
 const file=name=>new File(['fixture'],name,{type:'image/png'});
 const choose=(input,files)=>{input.files=files;input.listeners.change();};
+// The existing minimal DOM has no form validity or native change dispatch.
+Node.prototype.checkValidity=function(){
+ if(this.disabled)return true;
+ if(this.required&&!this.value)return false;
+ if(this.tagName==='select')return this.children.some(n=>n.tagName==='option'&&n.value===this.value&&!n.disabled);
+ if(this.type==='number'&&this.value!=='')return Number.isFinite(Number(this.value))&&
+   (this.min===undefined||Number(this.value)>=Number(this.min))&&(this.max===undefined||Number(this.value)<=Number(this.max));
+ return true;
+};
+Node.prototype.dispatchEvent=function(event){this.listeners[event.type]?.(event);};
+const creatorQuery=Node.prototype.querySelectorAll;
+Node.prototype.querySelectorAll=function(selector){
+ if(selector==='[data-operation-param]')return walk(this,n=>n.dataset.operationParam!==undefined);
+ if(selector==='[name="operation_mode"]')return walk(this,n=>n.name==='operation_mode');
+ return creatorQuery.call(this,selector);
+};
 const named=name=>walk(content,node=>node.name===name)[0];
 const files=target=>walk(target,node=>node.type==='file');
 const auth=await import('./studio/auth.js');
@@ -18,7 +34,7 @@ function submitControl(media){
  const key=media==='image'?'generateImage.operationEdit':'generateVideo.submit';
  return controls(content).find(node=>node.textContent===t(key));
 }
-const imageModel={id:'fixture-image',provider_id:'fixture',media_type:'image',selectable:true,status:'release',size_presets:['1024x1024'],
+const imageModel={id:'fixture-image',provider_id:'fixture',provider_model:'actual-fixture-image',media_type:'image',selectable:true,status:'release',size_presets:['1024x1024'],
  operations:{image_edit:{supported:true,params:{size:{kind:'size'},seed:{kind:'seed'}},refs:[
  {roles:['image'],provider_field:'image',max_count:1,formats:['url']},{roles:['mask'],provider_field:'mask',max_count:1}]}}};
 const videoModel={id:'fixture-video',provider_id:'fixture',media_type:'video',selectable:true,status:'release',
@@ -34,6 +50,9 @@ async function creator(media){
  const {render}=await import('./studio/features/generate-'+media+'/page.js');await render();
  named('provider').value=media==='image'?'catalog:fixture':'fixture';named('provider').listeners.change();
  named('prompt').value='Original prompt';if(media==='image')named('size').value='1024x1024';
+ // A restored draft which lost references now requires the explicit review.
+ const review=controls(content).find(n=>n.textContent===t('creation.reviewRestored'));
+ if(review && !review.parent.hidden) { assert.equal(submitControl(media).disabled,true); review.listeners.click(); }
  return submitControl(media).listeners.click;
 }
 """

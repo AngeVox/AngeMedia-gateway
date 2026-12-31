@@ -18,7 +18,7 @@ function imageUrlFromResult(result) {
 
 export function renderResultEmpty(target) {
   stopJobResultTracker(target);
-  mount(target, emptyState(t('generateImage.resultEmptyTitle')));
+  mount(target, emptyState(t('generateImage.resultEmptyTitle'), t('generateImage.resultEmptyCopy')));
 }
 
 export function renderResultLoading(target) {
@@ -26,12 +26,13 @@ export function renderResultLoading(target) {
   mount(target, loadingState(t('generateImage.generating')));
 }
 
-export function renderResultQueued(target, result, prompt) {
+export function renderResultQueued(target, result, prompt, onTerminal) {
   startJobResultTracker(target, {
     jobId: result.job_id,
     mediaType: 'image',
     prompt,
     initial: result,
+    onTerminal,
   });
 }
 
@@ -81,9 +82,9 @@ export function renderResultError(target, error) {
   stopJobResultTracker(target);
   const diagnostics = errorDiagnostics(error);
   const code = error?.safe?.code;
-  const markupKey = typeof code === 'string' && code.startsWith('image_markup_') ? `generateImage.${code}` : '';
-  const localized = markupKey ? t(markupKey) : '';
-  const message = localized && localized !== markupKey ? localized
+  const referenceKey = typeof code === 'string' && /^(?:image_markup_|image_mask_|image_reference_unavailable$)/.test(code) ? `generateImage.${code}` : '';
+  const localized = referenceKey ? t(referenceKey) : '';
+  const message = localized && localized !== referenceKey ? localized
     : safeErrorMessage(error, error?.status === 409 ? t('generateImage.duplicate') : t('generateImage.error'));
   mount(target,
     el('div', { class: 'diagnostic-card' },

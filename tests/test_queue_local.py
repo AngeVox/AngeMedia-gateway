@@ -1,5 +1,6 @@
 """SQLite-backed local queue backend contracts."""
 from __future__ import annotations
+from video_fixture_support import MP4
 
 import os
 import shutil
@@ -65,6 +66,21 @@ class LocalQueueBackendTest(unittest.TestCase):
         self.assertEqual(message_id, f"local-{message.dispatch_id}")
         backend.healthcheck()
         self.assertIsNone(backend.revoke(message_id))
+
+    def test_preclaim_busy_is_not_recorded_as_delivered_or_ambiguous(self) -> None:
+        from angemedia_gateway.queue.local_backend import LocalQueueBackend
+        from angemedia_gateway.queue.settings import QueueSettings, WORKER_TASK_NAME
+        from angemedia_gateway.services.worker_claim import WorkerClaimBusy
+
+        runtime = Mock()
+        runtime.handle.side_effect = WorkerClaimBusy("worker claim temporarily blocked")
+        backend = LocalQueueBackend(
+            settings=QueueSettings(enabled=True, backend="local"), runtime=runtime,
+        )
+        with patch("angemedia_gateway.services.local_worker_failure_recovery.LocalWorkerFailureRecovery") as recovery:
+            with self.assertRaises(WorkerClaimBusy):
+                backend.publish(topic=WORKER_TASK_NAME, message=self._message())
+            recovery.return_value.handle_unhandled.assert_not_called()
 
     def test_publish_rejects_unknown_topic_and_raw_dict(self) -> None:
         from angemedia_gateway.queue.local_backend import LocalQueueBackend
@@ -412,7 +428,11 @@ class LocalQueueEndToEndTest(unittest.TestCase):
         from angemedia_gateway.services.video_job_admission import VideoJobAdmissionService
 
         policy, dispatcher = self._runtime_and_dispatcher()
-        with patch.dict(os.environ, {"QUEUE_SMOKE_FAKE_PROVIDERS": "true"}, clear=False):
+        with (
+            patch.dict(os.environ, {"QUEUE_SMOKE_FAKE_PROVIDERS": "true"}, clear=False),
+            patch("socket.getaddrinfo", side_effect=AssertionError("smoke must not resolve remote hosts")) as resolve,
+            patch("socket.create_connection", side_effect=AssertionError("smoke must not connect remotely")) as connect,
+        ):
             admitted = VideoJobAdmissionService(policy=policy).submit(
                 VideoRequest(
                     prompt="local queue video smoke",
@@ -422,6 +442,8 @@ class LocalQueueEndToEndTest(unittest.TestCase):
             )
             batches = [dispatcher.dispatch_once() for _ in range(3)]
 
+        resolve.assert_not_called()
+        connect.assert_not_called()
         self.assertEqual([batch.published for batch in batches], [1, 1, 1])
         job = get_job(admitted.job["id"])
         self.assertEqual(job["status"], "succeeded")
@@ -429,7 +451,10 @@ class LocalQueueEndToEndTest(unittest.TestCase):
         self.assertEqual(job["worker_kind"], "local")
         self.assertTrue(job["external_task_id"])
         self.assertEqual(self._asset_count(job["id"]), 1)
-        self.assertTrue(any(self.output_dir.glob("queue-smoke-video-*.mp4")))
+        files = list(self.output_dir.glob("video-agnes-*.mp4"))
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].read_bytes(), MP4)
+        self.assertNotIn("queue-smoke.invalid", str(job.get("output_json")))
 
 
 if __name__ == "__main__":

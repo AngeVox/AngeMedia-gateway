@@ -49,6 +49,11 @@ class ChatEntrypointsTest(RunFixture, unittest.IsolatedAsyncioTestCase):
         def call(name, args):
             return {'role': 'assistant', 'content': None, 'tool_calls': [{'id': name, 'type': 'function',
                 'function': {'name': name, 'arguments': json.dumps(args)}}]}, 'tool_calls'
+        if self.mode == 'window':
+            if not tools:
+                return call('job_search', {'status': 'failed', 'time_field': 'completed_at', 'last_hours': 24, 'limit': 1})
+            page = json.loads(tools[-1]['content'])['data']
+            return {'role': 'assistant', 'content': f"结束时间已知的失败任务共 {page['matched_total']} 条，本页 {page['count']} 条。"}, 'stop'
         if not tools: return call('job_search', {'status': 'failed', 'limit': 1})
         last = json.loads(tools[-1]['content'])
         if len(tools) == 1: return call('job_safe_summary', {'job_id': last['data']['items'][0]['id']})
@@ -67,6 +72,72 @@ class ChatEntrypointsTest(RunFixture, unittest.IsolatedAsyncioTestCase):
         replay = await self.client.post('/v1/assistant/chat/stream', json=payload)
         self.assertIn(self.asset, replay.text); self.assertIn('job_search', replay.text)
         self.assertEqual(len(self.fixture.requests), count)
+
+    async def test_legacy_chat_replay_keeps_rejected_proposal_facts_separate_from_model_json(self):
+        from contextlib import closing
+        from angemedia_gateway.db.connection import db_connect
+        from angemedia_gateway.repositories.provider_runtime_config import update_provider_runtime_config
+
+        update_provider_runtime_config('agnes_image', enabled=True, api_key='fixture-local-image-key')
+        model_text = '{"status":"success","message":"我会继续生成。"}'
+        self.fixture.reply = lambda _, messages: (
+            ({'role': 'assistant', 'content': model_text}, 'stop')
+            if any(m['role'] == 'tool' for m in messages) else
+            ({'role': 'assistant', 'content': None, 'tool_calls': [{
+                'id': 'image-proposal', 'type': 'function', 'function': {
+                    'name': 'propose_image', 'arguments': json.dumps({'request': {
+                        'model': 'agnes-2-5', 'prompt': '风景明信片', 'output_format': 'png'}})}}]}, 'tool_calls')
+        )
+
+        def counts():
+            with closing(db_connect()) as conn:
+                return tuple(conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+                             for table in ('assistant_actions', 'jobs', 'job_dispatches', 'assets'))
+
+        baseline = counts()
+        payload = {'message': '帮我生成一张风景明信片。', 'request_key': uuid4().hex}
+        response = await self.client.post('/v1/assistant/chat', json=payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        receipt = body['run']['output']['business_observation']
+        self.assertEqual(body['status'], 'succeeded')  # Completed answer, not a successful draft.
+        self.assertEqual(body['answer'], model_text)
+        self.assertEqual(receipt['proposal_write_outcome'], 'rejected_without_commit')
+        self.assertEqual(receipt['proposal_revision_count'], 0)
+        self.assertFalse(receipt['answer_is_receipt'])
+        self.assertEqual(body['message']['business_observation'], receipt)
+
+        calls = len(self.fixture.requests)
+        stream = await self.client.post('/v1/assistant/chat/stream', json=payload)
+        self.assertEqual(stream.status_code, 200, stream.text)
+        done = [json.loads(line[6:]) for frame in stream.text.split('\n\n')
+                if frame.startswith('event: done\n') for line in frame.splitlines()
+                if line.startswith('data: ')]
+        self.assertEqual(len(done), 1)
+        self.assertEqual(done[0]['run']['id'], body['run']['id'])
+        self.assertEqual(done[0]['message']['business_observation'], receipt)
+        self.assertEqual(len(self.fixture.requests), calls)
+
+        history = (await self.client.get(
+            f"/v1/admin/assistant/conversations/{body['session_id']}")).json()['messages']
+        published = next(m for m in history if m['id'] == body['message']['id'])
+        self.assertEqual((published['content'],published['business_observation']), (model_text,receipt))
+        self.assertEqual(counts(), baseline)
+
+    async def test_chat_can_answer_failure_window_from_filtered_total_not_first_page(self):
+        from datetime import datetime, timezone
+        from angemedia_gateway.db.connection import db_transaction
+        self.mode = 'window'
+        now = datetime.now(timezone.utc).isoformat()
+        # A legacy failure with unknown end time must not be guessed from its creation/update.
+        with db_transaction() as conn:
+            conn.execute('UPDATE jobs SET completed_at=NULL WHERE id=?', (self.job['id'],))
+        for _ in range(2):
+            create_job(kind='video', status='failed', completed_at=now)
+        response = await self.client.post('/v1/assistant/chat', json={'message': '过去 24 小时有多少任务失败？'})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn('共 2 条，本页 1 条', response.json()['answer'])
+        self.assertEqual(response.json()['run']['tool_calls'], 1)
 
     async def test_natural_creative_followups_keep_current_question_once_and_safe_history(self):
         self.mode = 'creative'

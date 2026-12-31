@@ -15,12 +15,19 @@ from angemedia_gateway.repositories.video_tasks import upsert_video_task
 from angemedia_gateway.services.video_job_refresh import VideoJobRefreshService
 
 
+# These are successful provider deliveries exercising transaction boundaries,
+# not completed-without-output responses. The injected localizer still writes
+# local fixture bytes and never downloads from the reserved .invalid host.
+def completed_receipt():
+    return {'status':'completed','video_url':'https://example.invalid/collected.mp4'}
+
+
 def child_service(path,job_id,name):
     _service(path)
     import angemedia_gateway.config as C
     helper=LegacyVideoFixture();helper.output=C.OUTPUT_DIR
     job=get_job(job_id);result=helper.localized(job['external_task_id'],name=name)
-    return VideoJobRefreshService(poll_task_func=AsyncMock(return_value={'status':'completed'}),
+    return VideoJobRefreshService(poll_task_func=AsyncMock(return_value=completed_receipt()),
         localize_video_result_func=AsyncMock(return_value=result),min_poll_interval_seconds=0)
 
 
@@ -37,7 +44,7 @@ def exit_child(path,job_id,boundary):
 
 def collection_child(path,job_id,name,barrier,output):
     service=child_service(path,job_id,name)
-    async def poll(task_id):barrier.wait(20);return {'status':'completed'}
+    async def poll(task_id):barrier.wait(20);return completed_receipt()
     service.poll_task_func=poll
     response=asyncio.run(service.refresh(job_id));output.put(response['refresh_status'])
 

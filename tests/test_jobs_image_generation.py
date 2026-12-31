@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import base64
 import copy
+import io
+from urllib.parse import urlsplit
+from PIL import Image
 import json
 import os
 import shutil
@@ -24,6 +27,8 @@ os.environ.setdefault("SILICONFLOW_API_KEY", "sf-test-secret-value")
 
 import angemedia_gateway.config as C  # noqa: E402
 from angemedia_gateway.schemas import ImageRequest  # noqa: E402
+from angemedia_gateway.providers.errors import ProviderValidationError, ProviderAuthError, RateLimited
+from angemedia_gateway.services.image_dispatch import ImageDispatchFailure
 from angemedia_gateway.services.media_service import (  # noqa: E402
     MediaService,
     ImageProvidersFailed,
@@ -62,7 +67,7 @@ class FakeFailingProvider:
     """模拟失败的图片 provider。"""
 
     async def generate(self, req: ImageRequest, target: object) -> dict:
-        raise RuntimeError("simulated provider failure")
+        raise ProviderValidationError("simulated provider failure")
 
 
 class _ImageJobTestBase(unittest.TestCase):
@@ -120,9 +125,16 @@ class _ImageJobTestBase(unittest.TestCase):
         return ImageRequest(**defaults)
 
 
+def _png_bytes(color="blue"):
+    buf=io.BytesIO()
+    Image.new("RGB",(4,4),color=color).save(buf,format="PNG")
+    return buf.getvalue()
+PNG=_png_bytes()
+B64=base64.b64encode(PNG).decode("ascii")
+
 SUCCESS_RESULT = {
     "created": 1717500000,
-    "data": [{"url": "http://testserver/generated/test.png", "revised_prompt": "a cat"}],
+    "data": [{"b64_json": B64, "revised_prompt": "a cat"}],
 }
 
 
@@ -964,7 +976,7 @@ class ImageJobLegacyRecordsTest(_ImageJobTestBase):
         """generated asset 写入仍正常。"""
         # 创建真实输出文件，让 _save_generated_asset 能找到它
         fake_file = self._output_dir / "test_asset.png"
-        fake_file.write_bytes(b"\x89PNG\r\n")
+        fake_file.write_bytes(PNG)
         fake_result = {
             "created": 1717500000,
             "data": [{"url": f"{C.PUBLIC_BASE_URL}/generated/test_asset.png", "local_path": str(fake_file), "revised_prompt": "a cat"}],
@@ -1078,7 +1090,7 @@ class ImageJobFailureTest(_ImageJobTestBase):
 
         class SecretLeakingProvider:
             async def generate(self, req, target):
-                raise RuntimeError("API key sk-leaked-secret-12345 rejected, Bearer am-leaked-token-67890 denied")
+                raise ProviderAuthError("API key sk-leaked-secret-12345 rejected, Bearer am-leaked-token-67890 denied")
 
         req = self._make_request()
         with patch("angemedia_gateway.services.media_service.resolve_chain") as mock_chain, \
@@ -1147,7 +1159,7 @@ class ImageJobOutputJsonTest(_ImageJobTestBase):
         """b64_json response 不得把完整 base64 写入 jobs.output_json。"""
         b64_result = {
             "created": 1717500000,
-            "data": [{"b64_json": "A" * 10000, "revised_prompt": "a cat"}],
+            "data": [{"b64_json": B64, "revised_prompt": "a cat"}],
         }
         req = self._make_request(response_format="b64_json")
         with patch("angemedia_gateway.services.media_service.resolve_chain") as mock_chain, \
@@ -1161,7 +1173,8 @@ class ImageJobOutputJsonTest(_ImageJobTestBase):
         self.assertTrue(output["has_b64_json"])
         self.assertFalse(output["has_url"])
         # 完整 b64 不在 output_json 中
-        self.assertNotIn("A" * 10000, job["output_json"])
+        self.assertNotIn(B64, job["output_json"])
+        self.assertEqual(result["data"][0]["b64_json"],B64)
 
 
 # ── 17-22. asset.job_id 关联测试 ─────────────────────
@@ -1197,7 +1210,7 @@ class ImageAssetJobIdTest(_ImageJobTestBase):
         """image generation 成功后，asset 的 job_id 等于 response 的 job_id。"""
         # 创建真实输出文件
         fake_file = self._output_dir / "test-asset-job.png"
-        fake_file.write_bytes(b"\x89PNG\r\n")
+        fake_file.write_bytes(PNG)
         fake_result = {
             "created": 1717500000,
             "data": [{"url": f"{C.PUBLIC_BASE_URL}/generated/test-asset-job.png", "local_path": str(fake_file), "revised_prompt": "a cat"}],
@@ -1208,7 +1221,7 @@ class ImageAssetJobIdTest(_ImageJobTestBase):
             mock_chain.return_value = [type("T", (), {"provider": "siliconflow", "model": "kolors"})()]
             result = await_compat(self.service.create_image(req))
         # asset 存在
-        asset = self._get_asset_by_url_path("/generated/test-asset-job.png")
+        asset = self._get_asset_by_url_path(urlsplit(result["data"][0]["url"]).path)
         self.assertIsNotNone(asset)
         # asset.job_id 等于 response.job_id
         self.assertEqual(asset["job_id"], result["job_id"])
@@ -1216,7 +1229,7 @@ class ImageAssetJobIdTest(_ImageJobTestBase):
     def test_asset_job_kind_is_image(self) -> None:
         """通过 asset["job_id"] 查 job，断言 kind == 'image'。"""
         fake_file = self._output_dir / "kind-check.png"
-        fake_file.write_bytes(b"\x89PNG\r\n")
+        fake_file.write_bytes(PNG)
         fake_result = {
             "created": 1717500000,
             "data": [{"url": f"{C.PUBLIC_BASE_URL}/generated/kind-check.png", "local_path": str(fake_file), "revised_prompt": "test"}],
@@ -1225,9 +1238,9 @@ class ImageAssetJobIdTest(_ImageJobTestBase):
         with patch("angemedia_gateway.services.media_service.resolve_chain") as mock_chain, \
             patch("angemedia_gateway.services.media_service.PROVIDERS", {"siliconflow": FakeImageProvider(fake_result)}):
             mock_chain.return_value = [type("T", (), {"provider": "siliconflow", "model": "kolors"})()]
-            await_compat(self.service.create_image(req))
+            result=await_compat(self.service.create_image(req))
         # 先查 asset
-        asset = self._get_asset_by_url_path("/generated/kind-check.png")
+        asset = self._get_asset_by_url_path(urlsplit(result["data"][0]["url"]).path)
         self.assertIsNotNone(asset)
         self.assertIsNotNone(asset["job_id"])
         # 再用 asset["job_id"] 查 job
@@ -1238,7 +1251,7 @@ class ImageAssetJobIdTest(_ImageJobTestBase):
     def test_job_create_failure_does_not_create_asset(self) -> None:
         """job 创建失败时，不允许生成一个无法追踪的 asset。"""
         fake_file = self._output_dir / "no-job-asset.png"
-        fake_file.write_bytes(b"\x89PNG\r\n")
+        fake_file.write_bytes(PNG)
         fake_result = {
             "created": 1717500000,
             "data": [{"url": f"{C.PUBLIC_BASE_URL}/generated/no-job-asset.png", "local_path": str(fake_file), "revised_prompt": "test"}],
@@ -1250,8 +1263,8 @@ class ImageAssetJobIdTest(_ImageJobTestBase):
             mock_chain.return_value = [type("T", (), {"provider": "siliconflow", "model": "kolors"})()]
             with self.assertRaisesRegex(RuntimeError, "DB failure"):
                 await_compat(self.service.create_image(req))
-        asset = self._get_asset_by_url_path("/generated/no-job-asset.png")
-        self.assertIsNone(asset)
+        with self._conn() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0],0)
 
     def test_generations_still_written(self) -> None:
         """generations 记录仍正常。"""
@@ -1267,13 +1280,13 @@ class ImageAssetJobIdTest(_ImageJobTestBase):
         finally:
             conn.close()
 
-    def test_multi_image_all_assets_share_job_id(self) -> None:
-        """多图输出时，每个 asset 的 job_id 都等于 response 的 job_id。"""
+    def test_unexpected_multi_image_fails_without_partial_success(self) -> None:
+        """n=1 的正式接口不接受上游额外输出，失败不产生部分作品。"""
         # 创建两个真实输出文件
         fake_file1 = self._output_dir / "multi-1.png"
         fake_file2 = self._output_dir / "multi-2.png"
-        fake_file1.write_bytes(b"\x89PNG\r\n1")
-        fake_file2.write_bytes(b"\x89PNG\r\n2")
+        fake_file1.write_bytes(PNG)
+        fake_file2.write_bytes(PNG)
         fake_result = {
             "created": 1717500000,
             "data": [
@@ -1282,20 +1295,16 @@ class ImageAssetJobIdTest(_ImageJobTestBase):
             ],
         }
         req = self._make_request()
+        from angemedia_gateway.services.image_dispatch import ImageDispatchFailure
         with patch("angemedia_gateway.services.media_service.resolve_chain") as mock_chain, \
             patch("angemedia_gateway.services.media_service.PROVIDERS", {"siliconflow": FakeImageProvider(fake_result)}):
             mock_chain.return_value = [type("T", (), {"provider": "siliconflow", "model": "kolors"})()]
-            result = await_compat(self.service.create_image(req))
-        self.assertIn("job_id", result)
-        job_id = result["job_id"]
-        # 两个 asset 都存在
-        asset1 = self._get_asset_by_url_path("/generated/multi-1.png")
-        asset2 = self._get_asset_by_url_path("/generated/multi-2.png")
-        self.assertIsNotNone(asset1)
-        self.assertIsNotNone(asset2)
-        # 两个 asset 的 job_id 都等于 response 的 job_id
-        self.assertEqual(asset1["job_id"], job_id)
-        self.assertEqual(asset2["job_id"], job_id)
+            with self.assertRaises(ImageDispatchFailure):
+                await_compat(self.service.create_image(req))
+        with self._conn() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0],0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM generations").fetchone()[0],0)
+            self.assertEqual(conn.execute("SELECT status FROM jobs").fetchone()[0],"failed")
 
     def test_fallback_asset_job_id_matches_job(self) -> None:
         """provider fallback 场景：第一个失败，第二个成功，asset.job_id = job_id，只创建一个 job。"""
@@ -1304,7 +1313,7 @@ class ImageAssetJobIdTest(_ImageJobTestBase):
         fail_target = RouteTarget(provider="fail_provider", model="fail-model")
         # 第二个 provider 成功，生成本地文件
         ok_file = self._output_dir / "fallback-ok.png"
-        ok_file.write_bytes(b"\x89PNG\r\nok")
+        ok_file.write_bytes(PNG)
         ok_result = {
             "created": 1717500000,
             "data": [{"url": f"{C.PUBLIC_BASE_URL}/generated/fallback-ok.png", "local_path": str(ok_file), "revised_prompt": "fallback"}],
@@ -1322,7 +1331,7 @@ class ImageAssetJobIdTest(_ImageJobTestBase):
         self.assertEqual(self._count_jobs(), 1)
         self.assertIn("job_id", result)
         # 成功生成的 asset.job_id 等于 response["job_id"]
-        asset = self._get_asset_by_url_path("/generated/fallback-ok.png")
+        asset = self._get_asset_by_url_path(urlsplit(result["data"][0]["url"]).path)
         self.assertIsNotNone(asset)
         self.assertEqual(asset["job_id"], result["job_id"])
 
@@ -1348,7 +1357,7 @@ class WErr1ASanitizedErrorContractTest(_ImageJobTestBase):
 
         class ModelDisabledProvider:
             async def generate(self, req, target):
-                raise RuntimeError("30003 Model disabled")
+                raise ProviderValidationError("30003 Model disabled")
 
         req = self._make_request()
         with patch("angemedia_gateway.services.media_service.resolve_chain") as mock_chain,              patch("angemedia_gateway.services.media_service.PROVIDERS", {"test": ModelDisabledProvider()}):
@@ -1372,7 +1381,7 @@ class WErr1ASanitizedErrorContractTest(_ImageJobTestBase):
 
         class ContentFilteredProvider:
             async def generate(self, req, target):
-                raise RuntimeError("content policy violation, prompt filtered")
+                raise ProviderValidationError("content policy violation, prompt filtered")
 
         req = self._make_request()
         with patch("angemedia_gateway.services.media_service.resolve_chain") as mock_chain,              patch("angemedia_gateway.services.media_service.PROVIDERS", {"test": ContentFilteredProvider()}):
@@ -1396,7 +1405,7 @@ class WErr1ASanitizedErrorContractTest(_ImageJobTestBase):
 
         class AuthFailedProvider:
             async def generate(self, req, target):
-                raise RuntimeError("401 Unauthorized, invalid api key")
+                raise ProviderAuthError("401 Unauthorized, invalid api key")
 
         req = self._make_request()
         with patch("angemedia_gateway.services.media_service.resolve_chain") as mock_chain,              patch("angemedia_gateway.services.media_service.PROVIDERS", {"test": AuthFailedProvider()}):
@@ -1421,7 +1430,7 @@ class WErr1ASanitizedErrorContractTest(_ImageJobTestBase):
 
         class RateLimitedProvider:
             async def generate(self, req, target):
-                raise RuntimeError("429 rate limit exceeded, quota insufficient")
+                raise RateLimited("429 rate limit exceeded, quota insufficient")
 
         req = self._make_request()
         with patch("angemedia_gateway.services.media_service.resolve_chain") as mock_chain,              patch("angemedia_gateway.services.media_service.PROVIDERS", {"test": RateLimitedProvider()}):
@@ -1445,7 +1454,7 @@ class WErr1ASanitizedErrorContractTest(_ImageJobTestBase):
 
         class SecretLeakingProvider:
             async def generate(self, req, target):
-                raise RuntimeError("api_key=sk-test-secret-12345 Authorization: Bearer am-leaked-token raw body: test")
+                raise ProviderValidationError("api_key=sk-test-secret-12345 Authorization: Bearer am-leaked-token raw body: test")
 
         req = self._make_request()
         with patch("angemedia_gateway.services.media_service.resolve_chain") as mock_chain,              patch("angemedia_gateway.services.media_service.PROVIDERS", {"test": SecretLeakingProvider()}):
@@ -1473,7 +1482,7 @@ class WErr2AResponseContractTest(_ImageJobTestBase):
 
         class ModelDisabledProvider:
             async def generate(self, req, target):
-                raise RuntimeError("30003 Model disabled")
+                raise ProviderValidationError("30003 Model disabled")
 
         req = self._make_request()
         with patch("angemedia_gateway.services.media_service.resolve_chain") as mock_chain,              patch("angemedia_gateway.services.media_service.PROVIDERS", {"test": ModelDisabledProvider()}):
@@ -1523,7 +1532,7 @@ class WErr2ABuiltinProviderFailureDiagnosticsTest(_ImageJobTestBase):
         req = self._make_request()
         with patch("angemedia_gateway.services.media_service.resolve_chain") as mock_chain,              patch("angemedia_gateway.services.media_service.PROVIDERS", {"test": CustomProviderFailure()}):
             mock_chain.return_value = [RouteTarget(provider="test", model="m")]
-            with self.assertRaises(ImageProvidersFailed):
+            with self.assertRaises(ImageDispatchFailure):
                 await_compat(self.service.create_image(req))
 
         jobs = list_jobs(kind="image", status="failed")
@@ -1531,7 +1540,9 @@ class WErr2ABuiltinProviderFailureDiagnosticsTest(_ImageJobTestBase):
         self.assertIsNotNone(job, "failed job should be accessible via list_jobs")
 
         # 断言结构化字段存在
-        self.assertIn("error_category", job, "error_category 字段缺失")
+        self.assertEqual(job["error_category"], "ambiguous_submit")
+        self.assertEqual(job["error_code"], "image_submit_ambiguous")
+        self.assertFalse(job["retryable"])
         self.assertIn("human_hint", job, "human_hint 字段缺失")
         self.assertIn("retryable", job, "retryable 字段缺失")
         self.assertIn("gateway_stage", job, "gateway_stage 字段缺失")
@@ -1833,8 +1844,8 @@ class SiliconFlowPayloadMappingTest(unittest.TestCase):
             ):
                 path_payload = asyncio.run(run("/uploads/source.png"))
 
-        self.assertEqual(remote_payload["image"], "https://example.com/source.png")
-        self.assertEqual(path_payload["image"], "data:image/png;base64,iVBORw0KGgo=")
+        self.assertEqual(remote_payload["images"], [{"url": "https://example.com/source.png"}])
+        self.assertEqual(path_payload["images"], [{"url": "data:image/png;base64,iVBORw0KGgo="}])
         self.assertEqual(remote_payload["image_size"], "1024x1024")
         self.assertTrue(all(value is not None for value in remote_payload.values()))
 

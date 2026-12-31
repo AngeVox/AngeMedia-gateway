@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
+from datetime import datetime
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -27,11 +29,15 @@ from angemedia_gateway.state import (  # noqa: E402
     init_db,
     update_job_status,
 )
+from angemedia_gateway.queue.celery_backend import QueueUnavailable  # noqa: E402
 from angemedia_gateway.repositories.settings import upsert_custom_provider  # noqa: E402
+from angemedia_gateway.services.assistant_business_reads import read_queue  # noqa: E402
+from angemedia_gateway.services.diagnostics_summary import DiagnosticsSummaryService  # noqa: E402
 
 
 class DiagnosticsSummaryApiTest(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"QUEUE_ENABLED": "true", "QUEUE_BACKEND": "local"}))
         self._tmp_dir = tempfile.mkdtemp(prefix="diagnostics-api-test-")
         self._db_path = Path(self._tmp_dir) / "secret-test.db"
         self._output_dir = Path(self._tmp_dir) / "absolute-output"
@@ -82,6 +88,70 @@ class DiagnosticsSummaryApiTest(unittest.TestCase):
             headers={"Authorization": "Bearer am-diagnostics-legacy-secret"},
         )
         self.assertEqual(legacy.status_code, 403)
+
+    def test_generated_url_shows_effective_address_and_local_scope(self) -> None:
+        self.login_admin()
+        path = "/v1/admin/diagnostics/summary"
+        for base, prefix, scope in (
+            ("https://media.example.test", "https://media.example.test/generated/", "configured"),
+            ("http://[::1]:9892", "http://[::1]:9892/generated/", "local"),
+            ("http://user:secret@example.test", None, "invalid"),
+        ):
+            with self.subTest(scope=scope), patch.object(C, "PUBLIC_BASE_URL", base):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["data"]["media"]["generated_url"], {"prefix": prefix, "scope": scope})
+
+    def test_assistant_queue_matches_full_diagnostics_without_reading_unrelated_data(self) -> None:
+        create_job(kind="image", status="queued", prompt="queue fixture")
+        # The two reads use the same isolated database and never probe a live broker.
+        with patch.dict(os.environ, {"QUEUE_ENABLED": "false", "QUEUE_BACKEND": "disabled"}):
+            full = DiagnosticsSummaryService().assistant_summary()
+            with (
+                patch("angemedia_gateway.services.dashboard_summary.list_assets") as assets,
+                patch("angemedia_gateway.services.diagnostics_summary.retention_preview") as retention,
+            ):
+                result, _ = read_queue({})
+                assets.assert_not_called()
+                retention.assert_not_called()
+        first_checked_at = datetime.fromisoformat(full["queue"].pop("checked_at"))
+        next_checked_at = datetime.fromisoformat(result["queue"].pop("checked_at"))
+        self.assertGreaterEqual(next_checked_at, first_checked_at)
+        self.assertEqual(result, {section: full[section] for section in ("queue", "dispatches")})
+        self.assertEqual(result["queue"]["status_counts"]["queued"], 1)
+        self.assertEqual(result["queue"]["check_scope"], "disabled")
+        self.assertIsNone(result["queue"]["healthy"])
+
+    def test_health_reports_broker_failure_and_directory_presence_only(self) -> None:
+        self.login_admin()
+        backend = Mock()
+        backend.healthcheck.side_effect = QueueUnavailable("fixture connection failure")
+        with (
+            patch.dict(os.environ, {"QUEUE_ENABLED": "true", "QUEUE_BACKEND": "celery"}),
+            patch("angemedia_gateway.services.diagnostics_summary.create_queue_backend", return_value=backend),
+        ):
+            response = self.client.get("/v1/admin/diagnostics/summary")
+        self.assertEqual(response.status_code, 200, response.text)
+        data = response.json()["data"]
+        self.assertEqual(data["health"]["status"], "degraded")
+        self.assertEqual(data["health"]["scope"], "local_configuration_and_connectivity")
+        self.assertFalse(data["health"]["media_write_verified"])
+        self.assertFalse(data["health"]["worker_liveness_verified"])
+        self.assertFalse(data["health"]["generation_verified"])
+        self.assertFalse(data["queue"]["healthy"])
+        self.assertEqual(data["queue"]["check_scope"], "broker_connection")
+        self.assertTrue(data["media"]["generated"]["exists"])
+        self.assertTrue(data["media"]["generated"]["is_directory"])
+        self.assertIsNone(data["media"]["generated"]["writable"])
+        self.assertFalse(data["media"]["generated"]["write_verified"])
+        path = self._output_dir / "not-directory"
+        path.write_text("file", encoding="utf-8")
+        with patch.object(C, "OUTPUT_DIR", path):
+            broken = DiagnosticsSummaryService().assistant_summary()
+        self.assertEqual(broken["health"]["status"], "degraded")
+        self.assertTrue(broken["media"]["generated"]["exists"])
+        self.assertFalse(broken["media"]["generated"]["is_directory"])
+        self.assertFalse(broken["media"]["generated"]["writable"])
 
     def test_summary_returns_safe_sections(self) -> None:
         failed = create_job(

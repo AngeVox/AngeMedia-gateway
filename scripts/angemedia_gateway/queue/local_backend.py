@@ -41,10 +41,15 @@ class LocalQueueBackend:
         if not isinstance(message, JobStageMessage):
             raise TypeError("LocalQueueBackend requires JobStageMessage")
         from ..services.local_worker_failure_recovery import LocalWorkerFailureRecovery
+        from ..services.worker_claim import WorkerClaimBusy
 
         recovery = LocalWorkerFailureRecovery()
         try:
             result = self._get_runtime().handle(message.to_dict())
+        except WorkerClaimBusy:
+            # The outbox dispatcher owns this not-yet-delivered lease and its
+            # retry/backoff. A failed claim is not an ambiguous provider call.
+            raise
         except Exception as exc:
             recovery_state = recovery.handle_unhandled(message, exc)
             log.error(

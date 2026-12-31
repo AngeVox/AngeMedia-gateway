@@ -6,7 +6,9 @@ import json
 
 from .. import config as C
 from ..db.connection import db_connect, db_transaction
+from .worker_claim import worker_claim_transaction
 from ..helpers import now_iso
+from ..job_time import job_elapsed_seconds
 from ..media import openai_image_response
 from ..media_execution_scope import MediaExecutionRejected, require_execution_target
 from ..providers.errors import BackendUnavailable, ProviderError
@@ -20,8 +22,11 @@ from ..repositories.job_events import append_job_event
 from ..repositories.jobs import claim_job_attempt, get_job, transition_job_in_connection
 from ..schemas import ImageRequest
 from .assistant_action_execution import action_job_execution
+from .image_delivery import image_storage_scope
 from .image_execution import ImageTaskSubmission
+from .image_dispatch import ImageDispatchFailure
 from .image_job_admission import parse_image_job_payload
+from ..repositories.image_execution_payloads import load_image_payload
 from .image_task_execution import image_task_execution
 from .job_lifecycle import StaleJobVersion
 
@@ -51,7 +56,7 @@ class ImageAsyncWorker:
     def _claim(self,message,job):
         if not staged_image_job(job) or message.stage not in {'image_generate','image_poll','image_import'}:
             raise ValueError('异步图片任务阶段无效')
-        with db_transaction(immediate=True) as conn:
+        with worker_claim_transaction() as conn:
             current=get_job(job['id'],conn=conn)
             if current is None or current['version']!=job['version'] or current['stage']!=message.stage or current['status'] not in {'queued','running'}:
                 return None,'stale'
@@ -88,9 +93,9 @@ class ImageAsyncWorker:
         return json.loads(job['input_json'])['async_image']
 
     def _expired(self,message,job):
-        start=datetime.fromisoformat(job['started_at'].replace('Z','+00:00'))
-        if start.tzinfo is None:start=start.replace(tzinfo=timezone.utc)
-        return message.attempt>=job['max_attempts'] or (self.now()-start).total_seconds()>=float(self._policy(job)['maximum'])
+        return message.attempt >= job['max_attempts'] or job_elapsed_seconds(
+            job['started_at'], now=self.now(),
+        ) >= float(self._policy(job)['maximum'])
 
     def _schedule(self,message,job,receipt,stage,*,task_id=None,status=None,result_url=None,delay=True,error_code=''):
         interval=float(self._policy(job)['interval'])
@@ -153,7 +158,8 @@ class ImageAsyncWorker:
                     for item in image_task_receipts(job['id'],conn=conn):
                         if item['state']=='prepared':finish_image_submission(conn,item)
                 return result
-            try:request,plan=parse_image_job_payload(json.loads(job['input_json']))
+            try:request,plan=parse_image_job_payload(load_image_payload(job))
+            except MediaExecutionRejected as exc:return self._fail(message,claimed,exc.code,'action_authorization',exc)
             except Exception as exc:return self._fail(message,claimed,'invalid_image_job_payload','validation',exc)
 
             async def submit(provider,req,target,index):
@@ -180,13 +186,14 @@ class ImageAsyncWorker:
                 return ImageTaskSubmission(task_id,target.model,index,delivery)
 
             try:
-                with action_job_execution(claimed):result=asyncio.run(self.executor.execute_staged(request,plan,submit))
+                with action_job_execution(claimed), image_storage_scope(message.job_id):result=asyncio.run(self.executor.execute_staged(request,plan,submit))
                 if isinstance(result,ImageTaskSubmission):return self._result(message,result.dispatch_status)
                 self.success(message,request,result,expected_version=claimed['version'])
                 return self._result(message,'succeeded')
             except Exception as exc:
                 if accepted_image_task(job['id']):raise
                 if isinstance(exc,MediaExecutionRejected):return self._fail(message,claimed,exc.code,'action_authorization',exc)
+                if isinstance(exc, ImageDispatchFailure):return self._fail(message,claimed,exc.code,exc.error_category,exc)
                 rows=image_task_receipts(job['id'])
                 uncertain=any(item['state'] in {'prepared','uncertain'} for item in rows) or any(provider!='modelscope' for provider,_ in plan.routes)
                 return self._fail(message,claimed,'image_submit_ambiguous' if uncertain else 'image_submit_rejected',
@@ -235,8 +242,8 @@ class ImageAsyncWorker:
             if not receipt or not receipt['result_url']:return self._fail(message,claimed,'image_task_result_missing','protocol')
             if self._expired(message,claimed):return self._fail(message,claimed,'image_import_timeout','local_timeout')
             try:
-                request=ImageRequest.model_validate(json.loads(job['input_json'])['request'])
-                with action_job_execution(claimed,phase='followup',target=(receipt['provider'],receipt['model'])),image_task_execution(claimed):
+                request=ImageRequest.model_validate(load_image_payload(job)['request'])
+                with action_job_execution(claimed,phase='followup',target=(receipt['provider'],receipt['model'])),image_task_execution(claimed),image_storage_scope(message.job_id):
                     require_execution_target(receipt['provider'],receipt['model'],operation='followup')
                     result=asyncio.run(self.executor.complete_builtin(request,receipt['provider'],receipt['model'],
                         openai_image_response(url=receipt['result_url']),started_at=job['started_at']))

@@ -49,7 +49,12 @@ def is_relative_to_path(path: Path, parent: Path) -> bool:
         return False
 
 
-def safe_unlink_under(path_text: str, base_dir: Path, *, raise_on_io_error: bool = False) -> bool:
+def storage_file_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def safe_unlink_under(path_text: str, base_dir: Path, *, raise_on_io_error: bool = False,
+                      expected_identity=None) -> bool:
     if not path_text:
         return False
     path = PurePath(path_text)
@@ -69,6 +74,8 @@ def safe_unlink_under(path_text: str, base_dir: Path, *, raise_on_io_error: bool
             info = folder.stat(parts[-1])
             if stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
                 raise HTTPException(status_code=400, detail="拒绝删除目录外文件")
+            if expected_identity is not None and storage_file_identity(info) != expected_identity:
+                raise HTTPException(status_code=409, detail={"code": "generated_file_changed"})
             return stat.S_ISREG(info.st_mode) and folder.unlink(parts[-1])
     except FileNotFoundError:
         return False

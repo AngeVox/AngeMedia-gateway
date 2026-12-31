@@ -6,7 +6,9 @@ from collections.abc import Callable
 import math
 from typing import Any
 
+from ..execution_text import validate_image_text_fields
 from ..image_markup import ImageMarkupError, validate_image_markup
+from ..image_mask import native_openai_mask_supported, validate_openai_image_mask
 from ..reference_images import (
     UnsafeImageReference,
     collect_image_reference_values,
@@ -20,11 +22,12 @@ from ..request_hash_builders import (
 from ..routing import resolve_chain
 from ..schemas import ImageRequest
 from .. import config as C
-from ..providers.catalog.loader import load_provider_catalog
+from ..providers.catalog.snapshot import get_catalog
 from ..providers.catalog.validation import image_operation_for_request
 from ..job_submission import JobSubmissionKey, PreparedJobAdmission
 from ..repositories.settings import get_custom_provider
 from .image_execution import ImageExecutionPlan, build_image_execution_plan
+from ..providers.catalog.snapshot import catalog_scope, get_snapshot
 from .job_admission import AdmissionResult, JobAdmissionService
 from .queue_smoke import queue_smoke_enabled, smoke_image_plan
 from .request_dedupe import IMAGE_REQUEST_HASH_VERSION, REQUEST_HASH_VERSION, request_hash_fields
@@ -38,7 +41,7 @@ def _omit_implicit_unused_size(req: ImageRequest, payload: dict[str, Any], plan:
     """引用归属与路由校验完成后，只移除操作不会使用的隐式尺寸。"""
     # 只省略所有已知目标都不使用、且用户未填写的默认尺寸；实际生成默认值仍固定保存。
     if 'size' not in req.model_fields_set and plan.mode == 'builtin':
-        models = [model for model in load_provider_catalog().models
+        models = [model for model in get_catalog().models
                   if (model.provider, model.provider_model) in plan.routes]
         operations = [model.operations.get(image_operation_for_request(req, model)) for model in models]
         if len(models) == len(plan.routes) and operations and all(
@@ -50,6 +53,7 @@ def _omit_implicit_unused_size(req: ImageRequest, payload: dict[str, Any], plan:
 
 def _canonical_request(req: ImageRequest, *, preflight_markup: bool = False) -> dict[str, Any]:
     payload = req.model_dump(exclude_none=True)
+    validate_image_text_fields(payload)
     unknown = set(payload) - _ALLOWED_FIELDS
     if unknown:
         raise ValueError(f"unsupported queued image fields: {', '.join(sorted(unknown))}")
@@ -99,6 +103,10 @@ class ImageJobAdmissionService:
 
     def prepare(self, req: ImageRequest) -> PreparedJobAdmission:
         """复用正式路由与校验，只准备快照；不创建任务或投递记录。"""
+        with catalog_scope():
+            return self._prepare_pinned(req, get_snapshot().digest)
+
+    def _prepare_pinned(self, req: ImageRequest, catalog_digest: str) -> PreparedJobAdmission:
         request_payload = _canonical_request(req, preflight_markup=True)
         if queue_smoke_enabled():
             plan = smoke_image_plan(req)
@@ -108,6 +116,14 @@ class ImageJobAdmissionService:
                 resolve_chain_func=self.resolve_chain_func,
                 get_custom_provider_func=self.get_custom_provider_func,
             )
+        if req.mask and plan.mode == "builtin" and any(native_openai_mask_supported(*route) for route in plan.routes):
+            references = collect_image_reference_values(req)
+            if references:
+                # The mask applies only to the first reference, in provider request order.
+                source = materialize_gateway_image_reference(references[0])
+                mask = materialize_gateway_image_reference(req.mask)
+                validate_openai_image_mask(base64.b64decode(source.partition(",")[2], validate=True),
+                                           base64.b64decode(mask.partition(",")[2], validate=True))
         _omit_implicit_unused_size(req, request_payload, plan)
         resolved_chain = [
             {"provider": provider, "model": model} for provider, model in plan.routes
@@ -145,6 +161,7 @@ class ImageJobAdmissionService:
             payload['async_image'] = {'version': 1, 'interval': interval, 'maximum': maximum}
             max_attempts = min(1000, max(3, math.ceil(maximum / interval) + 5))
         return PreparedJobAdmission.from_arguments(
+            catalog_digest=catalog_digest,
             kind="image",
             stage="image_generate",
             request_hash=request_hash,

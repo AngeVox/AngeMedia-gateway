@@ -15,6 +15,8 @@ DEFAULT_CUSTOM_IMAGE_CAPABILITIES: dict[str, Any] = {
     "supports_mask": False,
 }
 _ALLOWED_KEYS = {"image_edit", "max_reference_images", "supports_mask", "text_to_image"}
+CUSTOM_IMAGE_EDIT_OPTIONS = ("quality", "user")
+CUSTOM_IMAGE_GENERATE_OPTIONS = (*CUSTOM_IMAGE_EDIT_OPTIONS, "negative_prompt", "seed")
 
 
 def normalize_custom_image_capabilities(value: Any) -> dict[str, Any]:

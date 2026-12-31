@@ -79,6 +79,7 @@ def compose_env(args: argparse.Namespace) -> dict[str, str]:
         "ADMIN_DEFAULT_PASSWORD": ADMIN_PASSWORD,
         "GATEWAY_API_KEY": GATEWAY_KEY,
         "QUEUE_SMOKE_HOST_PORT": str(args.port),
+        "PUBLIC_BASE_URL": f"http://localhost:{args.port}",
         "QUEUE_SMOKE_FAKE_PROVIDERS": "true",
         "BUILTIN_PROVIDER_SILICONFLOW_ENABLED": "false",
         "BUILTIN_PROVIDER_MODELSCOPE_ENABLED": "false",
@@ -110,6 +111,8 @@ class Client:
         self.base_url = base_url.rstrip("/")
         self.cookie_jar = CookieJar()
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cookie_jar))
+        self.session_context: str | None = None
+        self.studio_revision: str | None = None
 
     def request(
         self,
@@ -121,7 +124,13 @@ class Client:
         expected: int = 200,
     ) -> Any:
         data = None
-        request_headers = {"Accept": "application/json", **(headers or {})}
+        request_headers = {"Accept": "application/json"}
+        if path.startswith("/v1/"):
+            if self.session_context:
+                request_headers["X-Studio-Session-Context"] = self.session_context
+            if self.studio_revision:
+                request_headers["X-Studio-Revision"] = self.studio_revision
+        request_headers.update(headers or {})
         if payload is not None:
             data = json.dumps(payload).encode("utf-8")
             request_headers["Content-Type"] = "application/json"
@@ -135,6 +144,8 @@ class Client:
             with self.opener.open(request, timeout=8) as response:
                 body = response.read()
                 status = int(response.status)
+                if path == "/studio" and status == 200:
+                    self.studio_revision = response.headers.get("X-Studio-Revision")
         except urllib.error.HTTPError as exc:
             body = exc.read()
             status = int(exc.code)
@@ -178,12 +189,21 @@ def wait_for_redis(args: argparse.Namespace, env: dict[str, str], *, timeout: fl
 
 
 def login(client: Client) -> None:
-    client.request(
+    response = client.request(
         "POST",
         "/v1/admin/login",
         payload={"username": "admin", "password": ADMIN_PASSWORD},
         expected=200,
     )
+    context = response.get("session_context")
+    if not isinstance(context, str) or len(context) != 64 or any(c not in "0123456789abcdef" for c in context):
+        raise SmokeError("admin login did not return a valid session context")
+    client.session_context = context
+    # A real cookie alone must not bypass the current Studio session contract.
+    unbound = Client(client.base_url)
+    unbound.opener = client.opener
+    unbound.request("GET", "/v1/admin/me", expected=409)
+    client.request("GET", "/v1/admin/me", expected=200)
 
 
 def submit_jobs(client: Client) -> tuple[str, str]:

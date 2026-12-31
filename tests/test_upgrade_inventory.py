@@ -40,6 +40,26 @@ class UpgradeInventoryTest(ActionWorkerFixture, unittest.TestCase):
     def agent(self):
         return self.repo.admit(self.session,uuid4().hex,{'message':'private-agent-input'},access=self.alice).run
 
+    def test_catalog_upgrade_pending_is_not_a_broken_v5_or_deployment_approval(self):
+        with closing(db_connect()) as conn:
+            conn.execute("DROP TRIGGER job_catalog_pin_immutable")
+            conn.execute("ALTER TABLE jobs DROP COLUMN catalog_digest")
+            conn.execute("DROP TABLE job_catalog_holds")
+            conn.execute("DROP TABLE catalog_selection")
+            conn.execute("DROP TABLE catalog_snapshots")
+            conn.execute("DELETE FROM schema_migrations WHERE version IN ('job_catalog_pins_v1','catalog_snapshot_store_v1')")
+        observed = self.scan()
+        self.assertEqual(observed['reason_counts'].get('catalog_schema_migration_pending'), 1)
+        self.assertNotIn('schema_migration_missing', observed['reason_counts'])
+        self.assertEqual(observed['inventory_gate'], 'blocked')
+        self.assertFalse(observed['deployment_ready'])
+        with closing(db_connect()) as conn:
+            conn.execute("INSERT INTO schema_migrations(version,applied_at) VALUES('job_catalog_pins_v1','test')")
+        partial = self.scan()
+        self.assertIn('catalog_schema_incomplete', partial['reason_counts'])
+        self.assertIn('schema_migration_missing', partial['reason_counts'])
+        self.assertNotIn('catalog_schema_migration_pending', partial['reason_counts'])
+
     def test_empty_current_schema_does_not_authorize_deployment(self):
         report=self.scan()
         self.assertEqual(report['inventory_gate'],'no_recorded_blockers')

@@ -12,12 +12,12 @@ providers:
     notes: Default image chain entry for Kolors.
     policy:
       sources: [https://docs.siliconflow.cn/docs/api/images-generations-post, https://docs.siliconflow.cn/docs/release-notes/overview]
-      reviewed_at: 2026-10-30
-      review_after: 2026-11-06
+      reviewed_at: 2026-12-27
+      review_after: 2027-01-26
       lifecycle: documented
       billing: unknown
       account_requirements: [credential, model_permission, real_name_verified]
-      notes: "接口已撤销batch_size并默认带显式水印；计费、权限和具体型号状态按平台及账户核对，政策记录不证明生成权限。"
+      notes: "接口已撤销batch_size并默认带显式水印；参考图从2026-12-18起改用images数组，旧模型的guidance_scale/cfg仍兼容。计费、权限和具体型号状态按平台及账户核对，政策记录不证明生成权限。"
 
   - id: modelscope
     display_name: ModelScope
@@ -107,11 +107,11 @@ providers:
     credential_keys: [AGNES_API_KEY]
     adapter_id: agnes_video
     ui_group: builtin_video
-    notes: Agnes Video v2.0 is the stable default; Video 2.5 remains selectable but may require model-specific account permission.
+    notes: Select Video 2.5 Flash or 2.5 for new tasks. Video v2.0 remains a legacy API compatibility default; access is unverified.
     policy:
       sources: [https://www.agnes-ai.com/zh-Hans/docs/pricing, https://wiki.agnes-ai.com/llms.txt]
-      reviewed_at: 2026-10-26
-      review_after: 2026-11-02
+      reviewed_at: 2026-12-27
+      review_after: 2027-01-03
       lifecycle: documented
       billing: unknown
       account_requirements: [credential, model_permission]

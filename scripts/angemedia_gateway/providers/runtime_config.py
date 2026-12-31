@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
 
 from .. import config as C
 from ..repositories.provider_runtime_config import get_provider_runtime_config
@@ -49,9 +49,13 @@ def resolve_provider_runtime_config(provider_id: str) -> ResolvedProviderRuntime
 
 def resolve_live_provider_runtime_config(provider_id: str) -> ResolvedProviderRuntimeConfig:
     """准备和最终校验始终核对当前配置，不能误读调用期间固定的快照。"""
-    row = get_provider_runtime_config(provider_id) or {}
+    return resolve_runtime_from_rows(provider_id, get_provider_runtime_config)
+
+
+def resolve_runtime_from_rows(provider_id: str, read_row: Callable[[str], dict[str, Any] | None]) -> ResolvedProviderRuntimeConfig:
+    row = read_row(provider_id) or {}
     runtime_key = str(row.get("api_key") or "").strip()
-    shared_row = get_provider_runtime_config("agnes_image") if provider_id == "agnes_video" and not runtime_key else {}
+    shared_row = read_row("agnes_image") if provider_id == "agnes_video" and not runtime_key else {}
     shared_key = str((shared_row or {}).get("api_key") or "").strip()
     env_key_getter = _API_KEY_GETTERS.get(provider_id, lambda: "")
     base_url_getter = _BASE_URL_GETTERS.get(provider_id, lambda: "")

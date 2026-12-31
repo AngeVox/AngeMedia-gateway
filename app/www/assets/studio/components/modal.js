@@ -69,7 +69,7 @@ export function noticeModal({ title, message, actionLabel, tone = '' }) {
   return modal.overlay;
 }
 
-function confirmation(modal, { confirmLabel, danger, onConfirm, errorMessage }, allowed = () => true, cancel) {
+function confirmation(modal, { confirmLabel, danger, onConfirm, errorMessage, onRejected }, allowed = () => true, cancel) {
   let busy = false;
   const cancelLabel = cancel.textContent;
   const error = el('p', { class: 'form-error', hidden: true, role: 'alert' });
@@ -86,7 +86,7 @@ function confirmation(modal, { confirmLabel, danger, onConfirm, errorMessage }, 
         await onConfirm?.({ isActive: modal.isActive });
         if (modal.isActive()) modal.close();
       } catch (cause) {
-        if (modal.isActive()) {
+        if (modal.isActive() && !onRejected?.(cause)) {
           error.textContent = safeErrorMessage(cause, errorMessage || t('common.actionUnconfirmed'));
           error.hidden = false;
         }
@@ -127,32 +127,62 @@ export function doubleConfirmModal({
   danger = true,
   onConfirm,
   errorMessage,
+  previewLabel = confirmLabel,
+  loadPreview,
+  previewContent,
+  revokePreview,
+  canPreviewAgain,
 }) {
-  const modal = createModal({ title });
+  // Only an unsubmitted preview is owned (and revocable) by this dialog.
+  let preview;
+  const revoke = (item) => { if (item) Promise.resolve(revokePreview?.(item)).catch(() => {}); };
+  const modal = createModal({ title, onClose: () => revoke(preview) });
   const { body, close } = modal;
   let step = 1;
 
-  function render() {
+  function render(feedback) {
     body.textContent = '';
+    if (step === 'unknown') {
+      const dismiss = button(t('common.close'), { onClick: close });
+      body.append(el('h2', {}, title), el('p', { class: 'form-error', role: 'alert' }, feedback), actions(dismiss));
+      dismiss.focus();
+      return;
+    }
     if (step === 1) {
+      const error = el('p', { class: 'form-error', hidden: !feedback, role: 'alert' }, feedback);
+      const next = button(previewLabel, {
+        variant: danger ? 'danger' : 'primary',
+        onClick: async () => {
+          if (step !== 1 || next.disabled || !modal.isActive()) return;
+          next.disabled = true;
+          error.hidden = true;
+          try {
+            // Keep the ordinary two-step modal synchronous when no server
+            // preview was requested. Only the preview path needs to wait.
+            const loaded = loadPreview ? await loadPreview() : undefined;
+            if (!modal.isActive()) { revoke(loaded); return; }
+            preview = loaded;
+            step = 2;
+            render();
+            body.querySelector('input')?.focus();
+          } catch (cause) {
+            if (!modal.isActive()) return;
+            error.textContent = safeErrorMessage(cause, errorMessage || t('common.actionUnconfirmed'));
+            error.hidden = false;
+          } finally { next.disabled = false; }
+        },
+      });
       body.append(
         el('h2', {}, title),
         el('p', {}, message),
-        actions(
-          button(cancelLabel, { onClick: close }),
-          button(confirmLabel, {
-            variant: danger ? 'danger' : 'primary',
-            onClick: () => {
-              step = 2;
-              render();
-              body.querySelector('input')?.focus();
-            },
-          }),
-        ),
+        error,
+        actions(button(cancelLabel, { onClick: close }), next),
       );
+      if (feedback) next.focus();
       return;
     }
 
+    const ticket = preview;
     const typed = input({
       class: 'form-input',
       type: 'text',
@@ -160,12 +190,31 @@ export function doubleConfirmModal({
       placeholder: confirmText,
     });
     const cancel = button(cancelLabel, { onClick: close });
-    const { confirm, error, status, refresh } = confirmation(modal, { confirmLabel, danger, onConfirm, errorMessage },
-      () => typed.value.trim() === confirmText, cancel);
+    const { confirm, error, status, refresh } = confirmation(modal, { confirmLabel, danger, errorMessage,
+      onConfirm: async (ctx) => {
+        // Closing a dialog cannot cancel a mutation already sent to the server.
+        preview = undefined;
+        await onConfirm?.({ ...ctx, preview: ticket });
+      },
+      onRejected: loadPreview && ((cause) => {
+        typed.value = '';
+        if (canPreviewAgain?.(cause)) {
+          revoke(ticket);
+          step = 1;
+          render(safeErrorMessage(cause, errorMessage || t('common.actionUnconfirmed')));
+        } else {
+          // Ambiguous write outcome: display readback guidance, never replay it.
+          step = 'unknown';
+          render(t('common.actionUnconfirmed'));
+        }
+        return true;
+      }),
+    }, () => step === 2 && (!loadPreview || preview === ticket) && typed.value.trim() === confirmText, cancel);
     typed.addEventListener('input', refresh);
     body.append(
       el('h2', {}, title),
       el('p', {}, secondMessage),
+      ...(previewContent ? [previewContent(preview)] : []),
       typed,
       error,
       status,

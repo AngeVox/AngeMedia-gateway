@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from ..helpers import now_iso
-from ..providers.catalog.loader import load_provider_catalog
+from ..providers.catalog.snapshot import get_catalog
 from ..providers.endpoint_policy import validate_provider_base_url
 from ..providers.errors import ProviderError
 from ..providers.runtime_config import MODELSCOPE_API_BASE_URL, ResolvedProviderRuntimeConfig, resolve_provider_runtime_config
@@ -37,12 +37,20 @@ def capture_connection_context(provider_id: str) -> ProviderConnectionContext:
     runtime = resolve_provider_runtime_config(provider_id)
     stored = get_provider_runtime_config(provider_id) or {}
     shared_stored = get_provider_runtime_config("agnes_image") if provider_id == "agnes_video" else {}
+    return connection_context_from_config(provider_id, runtime, stored, shared_stored or {},
+                                          builtin_provider_enabled(provider_id), resolve_saved_provider_transport)
+
+
+def connection_context_from_config(
+    provider_id: str, runtime: ResolvedProviderRuntimeConfig, stored: dict, shared_stored: dict,
+    enabled: bool, read_transport: Callable[[str], ProviderTransportDecision],
+) -> ProviderConnectionContext:
     models_base_url = runtime.base_url if provider_id in MODELS_ENDPOINT_PROVIDERS else None
     project_model_ids: tuple[str, ...] = ()
     if provider_id == "modelscope" and runtime.base_url == MODELSCOPE_API_BASE_URL:
         models_base_url = f"{MODELSCOPE_API_BASE_URL}/v1"
         project_model_ids = tuple(sorted({
-            model.provider_model for model in load_provider_catalog().models
+            model.provider_model for model in get_catalog().models
             if model.provider == provider_id and model.selectable
         }))
     details = {
@@ -51,9 +59,8 @@ def capture_connection_context(provider_id: str) -> ProviderConnectionContext:
         "api_key_source": _api_key_source(provider_id, runtime.api_key, stored, shared_stored or {}),
     }
 
-    enabled = builtin_provider_enabled(provider_id)
     try:
-        transport = resolve_saved_provider_transport(provider_id)
+        transport = read_transport(provider_id)
     except ValueError:
         return ProviderConnectionContext(runtime, enabled, None, True, details, models_base_url, project_model_ids)
     return ProviderConnectionContext(runtime, enabled, transport, False, details, models_base_url, project_model_ids)

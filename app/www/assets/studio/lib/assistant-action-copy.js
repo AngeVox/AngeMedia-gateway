@@ -1,10 +1,17 @@
 import { t } from '../i18n.js';
+import { truncateText } from './format.js';
 export { displayJobProvider as actionProvider } from './job-display.js';
 
 export function actionText(key, fallback = 'generic_error') {
   const translationKey = 'assistant.action.' + key;
   const translated = t(translationKey);
   return translated === translationKey ? t('assistant.action.' + fallback) : translated;
+}
+
+export function artworkLinkLabel(index, count, prompt) {
+  const label = [actionText('artwork'), count > 1 ? index + 1 : null].filter(Boolean).join(' ');
+  const subject = typeof prompt === 'string' ? truncateText(prompt, 48) : '';
+  return { label, accessibleName: [label, subject].filter(Boolean).join(' · ') };
 }
 
 export const actionVersion = (version) => t('assistant.action.version').replace('{version}', version);

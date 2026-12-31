@@ -46,7 +46,7 @@ FRONTEND_DIR = PROJECT_ROOT / "app" / "www"
 
 HOST = os.getenv("PROXY_HOST", "0.0.0.0")
 PORT = env_int("PROXY_PORT", "9890")
-PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", f"http://localhost:{PORT}").rstrip("/")
+PUBLIC_BASE_URL = (os.getenv("PUBLIC_BASE_URL", "").strip() or f"http://localhost:{PORT}").rstrip("/")
 
 STATE_DIR = path_from_env("IMAGE_PROXY_STATE_DIR", os.path.expanduser("~/.image-proxy"))
 QUOTA_FILE = path_from_env("QUOTA_FILE", str(STATE_DIR / "quota_state.json"))

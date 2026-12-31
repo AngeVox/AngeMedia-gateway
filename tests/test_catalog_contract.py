@@ -42,7 +42,8 @@ from angemedia_gateway.providers.catalog.schema import (  # noqa: E402
     VALID_SIZE_MODES,
 )
 from angemedia_gateway.request_hash_builders import build_image_request_hash_payload  # noqa: E402
-from angemedia_gateway.routing import DEFAULT_CHAIN, MODEL_ALIASES, resolve_chain  # noqa: E402
+from angemedia_gateway.model_routes import catalog_default_image_chain
+from angemedia_gateway.routing import image_aliases, resolve_chain  # noqa: E402
 from angemedia_gateway.model_routes import InvalidModelSelector
 from angemedia_gateway.schemas import ImageRequest  # noqa: E402
 from angemedia_gateway.server import app  # noqa: E402
@@ -226,7 +227,7 @@ class CatalogYamlContractTest(unittest.TestCase):
         self.assertEqual(current_video.param_specs["mode"].default, "text")
         self.assertEqual(current_video.param_specs["size"].default, "720P")
         self.assertEqual(current_video.ref_input_spec.formats, ("url",))
-        self.assertEqual(current_video.ref_input_spec.max_total, 8)
+        self.assertEqual(current_video.ref_input_spec.max_total, 12)
 
         qwen = self.catalog.models_by_id["qwen"]
         self.assertEqual(qwen.size.mode, "freeform")
@@ -470,6 +471,53 @@ class CatalogApiProjectionContractTest(unittest.TestCase):
                     self.assertEqual(item["owned_by"], catalog_model["provider_id"])
 
 
+    def test_public_models_read_only_public_fields_and_refresh_after_changes(self) -> None:
+        import asyncio
+        from angemedia_gateway import config as C
+        from angemedia_gateway.db.connection import db_connect
+        from angemedia_gateway.state import ensure_default_admin_user, init_db
+        from angemedia_gateway.repositories.settings import set_config, set_builtin_provider_enabled, upsert_custom_provider
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(C, "DB_FILE", Path(tmp) / "public-models.db"):
+            init_db()
+            ensure_default_admin_user()
+            self.login_admin()
+            upsert_custom_provider({"id": "sample", "name": "My channel", "default_model": "example-model",
+                                    "base_url": "https://example.test/v1", "api_key": "private-test-marker"})
+            upsert_custom_provider({"id": "disabled", "default_model": "example", "enabled": False,
+                                    "base_url": "https://example.test"})
+            queries = []
+            def connect():
+                # The bounded display snapshot must be a worker-thread read, not Uvicorn-loop I/O.
+                with self.assertRaises(RuntimeError):
+                    asyncio.get_running_loop()
+                conn = db_connect()
+                conn.set_trace_callback(queries.append)
+                return conn
+
+            with patch.dict(os.environ, BUILTIN_PROVIDER_MODELSCOPE_ENABLED="false"), patch(
+                "angemedia_gateway.repositories.settings.db_connect", side_effect=connect
+            ) as calls:
+                first = self.client.get("/v1/models")
+                self.assertEqual(calls.call_count, 1)
+            self.assertEqual(first.status_code, 200, first.text)
+            data = first.json()["data"]
+            self.assertNotIn("modelscope", {item["owned_by"] for item in data})
+            self.assertEqual([item for item in data if item["owned_by"] == "custom_provider"], [
+                {"id": "custom:sample", "object": "model", "owned_by": "custom_provider",
+                 "display_name": "My channel", "default_model": "example-model"}])
+            selects = [q.lower() for q in queries if q.lstrip().upper().startswith("SELECT ")]
+            self.assertEqual(len(selects), 3)
+            self.assertTrue(all("api_key" not in q and "select *" not in q for q in selects))
+            with patch.dict(os.environ, BUILTIN_PROVIDER_MODELSCOPE_ENABLED="false"):
+                set_config("BUILTIN_PROVIDER_MODELSCOPE_ENABLED", "true")
+                second = self.client.get("/v1/models").json()["data"]
+                self.assertIn("modelscope", {item["owned_by"] for item in second})
+                set_builtin_provider_enabled("modelscope", False)
+                third = self.client.get("/v1/models").json()["data"]
+                self.assertNotIn("modelscope", {item["owned_by"] for item in third})
+
+
 class RoutingCompatibilityContractTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -480,7 +528,7 @@ class RoutingCompatibilityContractTest(unittest.TestCase):
             (model.provider, model.provider_model)
             for model in self.catalog.default_image_chain()
         ]
-        runtime_chain = [(target.provider, target.model) for target in DEFAULT_CHAIN]
+        runtime_chain = [(target.provider, target.model) for target in catalog_default_image_chain()]
         self.assertEqual(runtime_chain, catalog_chain)
 
         with patch("angemedia_gateway.routing.builtin_provider_enabled", return_value=True):
@@ -508,7 +556,7 @@ class RoutingCompatibilityContractTest(unittest.TestCase):
         with patch("angemedia_gateway.routing.builtin_provider_enabled", return_value=True):
             for alias, expected in alias_targets.items():
                 with self.subTest(alias=alias):
-                    if alias not in MODEL_ALIASES:
+                    if alias not in image_aliases():
                         continue
                     chain = resolve_chain(alias)
                     self.assertEqual(len(chain), 1)
@@ -557,7 +605,7 @@ class RoutingCompatibilityContractTest(unittest.TestCase):
         from angemedia_gateway.providers.base import RouteTarget
 
         overridden = RouteTarget("agnes_image", "explicit-operator-default")
-        with patch.dict(MODEL_ALIASES, {"agnes-image": overridden}), patch("angemedia_gateway.routing.builtin_provider_enabled", return_value=True):
+        with patch("angemedia_gateway.config.AGNES_IMAGE_MODEL", overridden.model), patch("angemedia_gateway.routing.builtin_provider_enabled", return_value=True):
             self.assertEqual(resolve_chain("agnes-image"), [overridden])
             self.assertEqual(resolve_chain("agnes-2-5"), [RouteTarget("agnes_image", "agnes-image-2.5-flash")])
 

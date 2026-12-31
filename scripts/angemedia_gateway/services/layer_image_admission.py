@@ -1,6 +1,7 @@
 """分层提案复用已确认图片入队，持久载荷显式区分分层和单图。"""
 import json
 
+from ..providers.catalog.snapshot import get_snapshot
 from ..job_submission import PreparedJobAdmission, submission_intent_hash
 from ..layered_images import LAYER_MODEL, LayeredImageRequest, layer_reference
 from .image_execution import ImageExecutionPlan
@@ -26,6 +27,7 @@ def prepare_layer_job(request: LayeredImageRequest) -> PreparedJobAdmission:
     payload = {"schema_version": 1, "operation_kind": LAYER_PURPOSE,
                "request": request.model_dump(), "route": LAYER_PLAN.to_dict()}
     return PreparedJobAdmission.from_arguments(
+        catalog_digest=get_snapshot().digest,
         kind="image", stage="image_generate", payload=payload,
         model=LAYER_MODEL, provider="bytedance", prompt=request.prompt,
         request_hash=submission_intent_hash(payload), request_hash_version=1, max_attempts=6,
@@ -33,7 +35,8 @@ def prepare_layer_job(request: LayeredImageRequest) -> PreparedJobAdmission:
 
 
 def layer_job_request(job) -> LayeredImageRequest:
-    payload = json.loads(job["input_json"])
+    from ..repositories.image_execution_payloads import load_image_payload
+    payload = load_image_payload(job)
     if (payload["schema_version"] != 1 or payload["operation_kind"] != LAYER_PURPOSE
             or payload["route"] != LAYER_PLAN.to_dict()):
         raise ValueError("分层任务快照无效")

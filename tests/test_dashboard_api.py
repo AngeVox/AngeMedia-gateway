@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from PIL import Image
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -160,11 +162,15 @@ class DashboardSummaryApiTest(unittest.TestCase):
 
     def test_summary_includes_recent_asset_summary(self) -> None:
         job = create_job(kind="image", status="succeeded", provider="p1", model="m1")
+        image_path = self._output_dir / "dash.png"
+        with Image.new("RGB", (4, 4), "green") as image:
+            image.save(image_path, "PNG")
         save_asset(
             id="asset-dash-1",
             filename="dash.png",
             storage_area="output",
             relative_path="dash.png",
+            size=image_path.stat().st_size,
             url_path="/generated/dash.png",
             media_type="image",
             source="generated",
@@ -198,6 +204,19 @@ class DashboardSummaryApiTest(unittest.TestCase):
         self.assertNotIn("storage_area", body)
         self.assertNotIn("relative_path", body)
         self.assertNotIn("token=secret", body)
+
+        # The same completed job remains searchable when its output can no longer be delivered.
+        image_path.unlink()
+        unavailable = self.client.get("/v1/admin/dashboard/summary")
+        self.assertEqual(unavailable.status_code, 200, unavailable.text)
+        damaged = unavailable.json()["data"]["recent_assets"][0]
+        self.assertEqual(damaged["id"], "asset-dash-1")
+        self.assertIsNone(damaged["url_path"])
+        self.assertEqual(damaged["delivery_status"], "unavailable")
+        self.assertEqual(damaged["job"], asset["job"])
+        self.assertEqual(damaged["generation"]["status"], asset["generation"]["status"])
+        self.assertEqual(damaged["generation"]["media_type"], "image")
+        self.assertIsNone(damaged["generation"]["result_url"])
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 """新进程从数据库恢复执行凭据，不依赖聊天正文或进程内授权缓存。"""
 from __future__ import annotations
+from image_fixture_support import PNG
 
 import multiprocessing
 import os
@@ -28,7 +29,7 @@ def execute_after_restart(path, message, output, crash=False):
             output.put({'reference_handles': names}); output.close(); output.join_thread()
             os._exit(23)
         calls.append(resolve_provider_runtime_config(target.provider).api_key == C.SILICONFLOW_API_KEY)
-        file = C.OUTPUT_DIR / 'restarted.png'; file.write_bytes(b'\x89PNG\r\n\x1a\nfixture')
+        file = C.OUTPUT_DIR / 'restarted.png'; file.write_bytes(PNG)
         return {'data': [{'url': C.PUBLIC_BASE_URL + '/generated/restarted.png', 'local_path': str(file)}]}
     async def localize(result, *args, **kwargs): return result
     worker = ImageJobWorker(executor=ImageExecutionService(providers={'siliconflow': SimpleNamespace(generate=generate)}, localize_image_result_func=localize))

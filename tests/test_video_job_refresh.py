@@ -1,4 +1,5 @@
 from __future__ import annotations
+from video_fixture_support import MP4
 
 import json
 import os
@@ -171,7 +172,7 @@ class VideoJobRefreshServiceTest(unittest.IsolatedAsyncioTestCase):
     async def test_completed_download_creates_asset_and_succeeds(self) -> None:
         job = self.create_video_job()
         local_file = self.output_dir / "video-refresh.mp4"
-        local_file.write_bytes(b"video-data")
+        local_file.write_bytes(MP4)
         service, _ = self.service({
             "task_id": "refresh-task-001",
             "status": "completed",
@@ -198,7 +199,7 @@ class VideoJobRefreshServiceTest(unittest.IsolatedAsyncioTestCase):
         """completed job 连续 refresh 两次只产生一个 asset；第二次不 poll 不 download。"""
         job = self.create_video_job()
         local_file = self.output_dir / "video-idempotent.mp4"
-        local_file.write_bytes(b"video-idempotent-data")
+        local_file.write_bytes(MP4)
         poll_func = AsyncMock(return_value={
             "task_id": "refresh-task-001",
             "status": "completed",
@@ -266,9 +267,9 @@ class VideoJobRefreshServiceTest(unittest.IsolatedAsyncioTestCase):
         })
         result = await service.refresh(job["id"])
         refreshed = get_job(job["id"])
-        self.assertEqual(result["refresh_status"], "download_pending")
+        self.assertEqual(result["refresh_status"], "output_pending")
         self.assertEqual(refreshed["status"], "running")
-        self.assertEqual(refreshed["retryable"], 1)
+        self.assertEqual(refreshed["retryable"], 0)
         with sqlite3.connect(self.db_path) as conn:
             count = conn.execute("SELECT COUNT(*) FROM assets WHERE job_id = ?", (job["id"],)).fetchone()[0]
         self.assertEqual(count, 0)
@@ -276,7 +277,7 @@ class VideoJobRefreshServiceTest(unittest.IsolatedAsyncioTestCase):
     async def test_raw_provider_fields_and_api_key_are_not_persisted(self) -> None:
         job = self.create_video_job()
         local_file = self.output_dir / "video-safe.mp4"
-        local_file.write_bytes(b"safe-video")
+        local_file.write_bytes(MP4)
         secret = "sk-refresh-secret-do-not-store"
         service, _ = self.service({
             "task_id": "refresh-task-001",

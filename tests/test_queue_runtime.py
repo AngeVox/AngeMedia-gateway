@@ -68,6 +68,20 @@ class QueueRuntimeServiceTest(unittest.TestCase):
         with self.assertRaises(QueueRuntimeError):
             validate_redis_url("http://127.0.0.1:6379")
 
+    def test_external_runtime_reports_mode_without_claiming_managed_process_state(self) -> None:
+        os.environ.pop("TRIM_PKGVAR", None)
+        os.environ.pop("TRIM_PKGETC", None)
+        for enabled, backend in (("true", "local"), ("false", "disabled"), ("true", "celery")):
+            with patch.dict(os.environ, {"QUEUE_ENABLED": enabled, "QUEUE_BACKEND": backend}):
+                result = self.service.summary()
+                self.assertEqual(result["backend"], backend)
+                self.assertEqual(result["platform"], "external")
+                self.assertFalse(result["can_switch"])
+                self.assertEqual(result["processes"], {"dispatcher": None, "worker": None})
+                with self.assertRaises(QueueRuntimeError) as caught:
+                    self.service.switch_backend("local")
+                self.assertEqual(caught.exception.status_code, 409)
+
     def test_managed_runtime_does_not_adopt_ambient_redis_url(self) -> None:
         os.environ["REDIS_URL"] = "redis://ambient.example:6379/0"
         os.environ["CELERY_BROKER_URL"] = "redis://ambient.example:6379/0"

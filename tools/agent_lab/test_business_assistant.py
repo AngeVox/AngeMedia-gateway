@@ -9,7 +9,7 @@ import sqlite3
 import sys
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,7 +24,7 @@ from angemedia_gateway.db.connection import db_connect
 from angemedia_gateway.repositories.assets import save_asset
 from angemedia_gateway.repositories.jobs import create_job
 from angemedia_gateway.repositories.settings import set_config_many, set_config
-from angemedia_gateway.routes import assistant_runs
+from angemedia_gateway.routes import assistant_conversations, assistant_runs
 from angemedia_gateway.services.assistant_business_tools import business_tools
 from angemedia_gateway.services.assistant_lifecycle import assistant_lifespan
 from angemedia_gateway.services.assistant_tools import AssistantToolDefinition
@@ -45,6 +45,7 @@ class BusinessAssistantTest(RunFixture, unittest.IsolatedAsyncioTestCase):
         self.fixture.reply = self.reply
         self.app = FastAPI(lifespan=assistant_lifespan)
         self.app.include_router(assistant_runs.router)
+        self.app.include_router(assistant_conversations.router)
         self.lifecycle = assistant_lifespan(self.app)
         await self.lifecycle.__aenter__()
         self.service = self.app.state.assistant_run_service
@@ -62,6 +63,8 @@ class BusinessAssistantTest(RunFixture, unittest.IsolatedAsyncioTestCase):
             return {"role": "assistant", "content": None, "tool_calls": [{"id": call_id, "type": "function",
                     "function": {"name": name, "arguments": json.dumps(args)}}]}, "tool_calls"
         if not tools:
+            if self.mode == "web_search":
+                return call("web_search", {}, "search-public")
             if self.mode == "logs":
                 return call("recent_logs", {"source": "api", "line_limit": 2}, "read-logs")
             args = {"job_id": "missing" if self.mode == "missing" else self.job["id"]}
@@ -72,6 +75,8 @@ class BusinessAssistantTest(RunFixture, unittest.IsolatedAsyncioTestCase):
             last = json.loads(tools[-1]["content"])
         except ValueError:
             last = {"status": "error", "code": tools[-1]["content"]}
+        if self.mode == "web_search":
+            return {"role": "assistant", "content": json.dumps({"points":[{"text":"The sample uses Python image libraries.", "source_ids":[1]}]})}, "stop"
         if last.get("status") == "error":
             return {"role": "assistant", "content": "记录或参数需要核对：" + last["code"]}, "stop"
         if len(tools) == 1 and self.mode != "logs":
@@ -91,6 +96,28 @@ class BusinessAssistantTest(RunFixture, unittest.IsolatedAsyncioTestCase):
                     return run
                 await asyncio.sleep(0.01)
         return await asyncio.wait_for(wait(), 10)
+
+    async def test_operation_presets_reach_native_model_without_losing_values_or_labels(self):
+        from angemedia_gateway.providers.catalog.api import model_api_response
+        from angemedia_gateway.providers.catalog.snapshot import get_catalog
+        model = "agnes-2-5"
+        def reply(_scenario, messages):
+            if any(m["role"] == "tool" for m in messages):
+                return {"role": "assistant", "content": "已读取目录预设，尚未生成图片。"}, "stop"
+            return {"role": "assistant", "content": None, "tool_calls": [{"id": "read-presets", "type": "function",
+                    "function": {"name": "catalog_model_capabilities", "arguments": json.dumps({"model": model})}}]}, "tool_calls"
+        self.fixture.reply = reply
+        post = await self.client.post(f"{BASE}/conversations/{self.session}/runs", json={
+            "request_key": uuid4().hex, "message": "Agnes 2.5 编辑图像时能用哪些宽高比和尺寸？"})
+        self.assertEqual(post.status_code, 202, post.text)
+        run = await self.finished(post.json()["run"]["id"])
+        self.assertEqual((run["status"], run["tool_calls"], run["model_calls"]), ("succeeded", 1, 2), run)
+        tool = next(m for m in self.fixture.requests[-1]["body"]["messages"] if m["role"] == "tool")
+        data = json.loads(tool["content"])["data"]
+        expected = model_api_response(get_catalog().models_by_id[model])["operations"]["image_to_image"]["params"]
+        for param in ("aspect_ratio", "size"):
+            self.assertEqual(data["operations"]["image_to_image"]["params"][param]["presets"], expected[param]["presets"])
+        self.assertFalse(data["generation_verified"])
 
     async def test_production_factory_uses_native_dependent_business_tools_and_replays(self):
         key = uuid4().hex
@@ -118,6 +145,56 @@ class BusinessAssistantTest(RunFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(secret, rows)
             self.assertNotIn("RunExecution", rows)
 
+    async def test_native_search_turn_has_exact_query_and_public_result_without_replay(self):
+        from angemedia_gateway.services.assistant_web_search import WebSearchConfig, observation
+        self.mode = "web_search"
+        key = uuid4().hex
+        search = WebSearchConfig("searxng", "http://searxng:8080/search")
+        data = observation("ok", sources=[{"title": "Official Python documentation", "url": "https://docs.python.org/3/",
+                                             "snippet": "The sample uses Python image libraries."}], fetched_at="2026-12-27T00:00:00+00:00")
+        body = {"request_key": key, "message": "Look up public image libraries", "web_search_query": "Python image libraries"}
+        with patch.dict("os.environ", {"ANGE_WEB_SEARCH_BACKEND": "searxng", "ANGE_WEB_SEARCH_SEARXNG_URL": "http://searxng:8080"}), \
+             patch("angemedia_gateway.services.assistant_web_search_execution.search_public_web", new=AsyncMock(return_value=data)) as mock:
+            status = await self.client.get(BASE + "/web-search/status")
+            self.assertEqual(status.json(), {"enabled": True})
+            set_config("SILICONFLOW_API_KEY", "private configured phrase")
+            for query in ("api_key=secret", "private configured phrase", "电脑192.168.1.2断线", "联系alice@example.org吧"):
+                invalid = await self.client.post(f"{BASE}/conversations/{self.session}/runs",
+                    json={**body, "web_search_query": query})
+                self.assertEqual(invalid.status_code, 422)
+                self.assertNotIn(query, invalid.text)
+            self.assertEqual(self.repo.ready(), [])
+            mock.assert_not_awaited()
+            accepted = await self.client.post(f"{BASE}/conversations/{self.session}/runs", json=body)
+            self.assertEqual(accepted.status_code, 202, accepted.text)
+            run = await self.finished(accepted.json()["run"]["id"])
+            self.assertEqual(run["status"], "succeeded", run)
+            self.assertEqual(run["output"]["web_search"], data)
+            self.assertIn("[1] «The sample uses Python image libraries.»", run["answer"])
+            self.assertEqual(run["output"]["search_interpretation"]["points"], [{"text":"The sample uses Python image libraries.", "source_ids":[1]}])
+            self.assertIn("Python image libraries", repr(self.fixture.requests[0]["body"]["messages"]))
+            self.assertNotIn("Look up public image libraries", repr(self.fixture.requests[0]["body"]["messages"]))
+            self.assertEqual([tool["function"]["name"] for tool in self.fixture.requests[0]["body"]["tools"]], ["web_search"])
+            replay = await self.client.post(f"{BASE}/conversations/{self.session}/runs", json=body)
+            self.assertEqual(replay.json(), {"created": False, "run": run})
+            changed = await self.client.post(f"{BASE}/conversations/{self.session}/runs",
+                json={**body, "web_search_query": "Changed question"})
+            self.assertEqual(changed.status_code, 409)
+            self.mode = "normal"
+            following = await self.submit()
+            self.assertEqual((await self.finished(following.json()["run"]["id"]))["status"], "succeeded")
+            recent = (await self.client.get(f"{BASE}/conversations/{self.session}?message_limit=2")).json()
+            self.assertTrue(all("web_search" not in item for item in recent["messages"]))
+            older = (await self.client.get(f"{BASE}/conversations/{self.session}",
+                params={"message_limit": 2, "before": recent["before"]})).json()
+            self.assertEqual(older["messages"][-1]["id"], run["assistant_message_id"])
+            self.assertEqual(older["messages"][-1]["web_search"], data)
+            self.assertEqual(older["messages"][-1]["search_interpretation"], run["output"]["search_interpretation"])
+            next_request = next(q for q in self.fixture.requests if q["body"].get("tools") and len(q["body"]["tools"]) > 1)
+            self.assertIn("docs.python.org", repr(next_request["body"]["messages"]))
+            self.assertNotIn("The sample uses Python image libraries.", repr(next_request["body"]["messages"]))
+            mock.assert_awaited_once_with(search, "Python image libraries")
+
     async def test_forged_hidden_runtime_is_rejected_before_business_handler(self):
         self.mode = "forged"
         accepted = await self.submit()
@@ -127,12 +204,62 @@ class BusinessAssistantTest(RunFixture, unittest.IsolatedAsyncioTestCase):
         events = self.repo.events(run["id"])
         self.assertFalse(any(event["event_type"] == "tool_started" for event in events))
 
+    async def test_native_tool_identity_is_checked_before_dispatch_and_scoped_to_run(self):
+        for mode, expected in (("reuse", ("failed", 2, 1)), ("unnamed", ("failed", 1, 0)),
+                               ("fresh", ("succeeded", 3, 2))):
+            def reply(_scenario, messages):
+                step = sum(m["role"] == "tool" for m in messages)
+                if step >= (1 if mode == "unnamed" else 2):
+                    return {"role": "assistant", "content": "done"}, "stop"
+                function = {"arguments": json.dumps({"job_id": self.job["id"]})}
+                if mode != "unnamed":
+                    function["name"] = "job_safe_summary"
+                call_id = f"read-{step if mode == 'fresh' else 0}"
+                return {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": call_id, "type": "function", "function": function}]}, "tool_calls"
+
+            self.fixture.reply = reply
+            before = len(self.fixture.requests)
+            response = await self.submit()
+            run = await self.finished(response.json()["run"]["id"])
+            with self.subTest(mode=mode):
+                self.assertEqual((run["status"], len(self.fixture.requests) - before, run["tool_calls"]), expected)
+                if run["status"] == "failed":
+                    self.assertEqual(run["output"]["error_code"], "invalid_tool_protocol")
+
     async def test_missing_job_is_a_tool_error_and_clarification_not_a_scope_refusal(self):
         self.mode = "missing"
         accepted = await self.submit()
         run = await self.finished(accepted.json()["run"]["id"])
         self.assertEqual(run["status"], "succeeded", run)
         self.assertIn("not_found", run["answer"])
+
+    async def test_diagnostic_exposure_and_dispatch_require_exact_per_run_operator_selection(self):
+        def diagnostic_reply(scenario, messages):
+            if any(m["role"] == "tool" for m in messages):
+                return {"role":"assistant", "content":"The test turn ended."}, "stop"
+            return {"role":"assistant", "content":None, "tool_calls":[{"id":"probe-one", "type":"function",
+                    "function":{"name":"provider_connection_test", "arguments":json.dumps({"provider_id":"openai_image"})}}]}, "tool_calls"
+        self.fixture.reply = diagnostic_reply
+        for scope, expected_contacts in ((None, 0), ({"tool":"network_probe","provider_id":"openai_image"}, 0),
+                                         ({"tool":"provider_connection_test","provider_id":"siliconflow"}, 0),
+                                         ({"tool":"provider_connection_test","provider_id":"openai_image"}, 1)):
+            before = len(self.fixture.requests)
+            req = {"request_key":uuid4().hex, "message":"Check only the selected channel action if one is authorized."}
+            if scope:
+                req["diagnostic_approval"] = scope
+            mock = AsyncMock(return_value={"status":"success","provider_id":"openai_image"})
+            with patch("angemedia_gateway.services.assistant_tools.probe_builtin_provider_connection", new=mock):
+                post = await self.client.post(f"{BASE}/conversations/{self.session}/runs", json=req)
+                self.assertEqual(post.status_code, 202)
+                result = await self.finished(post.json()["run"]["id"])
+                self.assertEqual(result["status"], "succeeded", result)
+            names = {t["function"]["name"] for t in self.fixture.requests[before]["body"]["tools"]}
+            self.assertEqual(len(names), 14 + int(bool(scope)))
+            self.assertEqual(names.intersection({"network_probe","provider_connection_test"}), {scope["tool"]} if scope else set())
+            self.assertEqual(mock.await_count, expected_contacts)
+            if expected_contacts:
+                mock.assert_awaited_once_with("openai_image")
 
     async def test_disable_before_admission_prevents_model_requests(self):
         set_config("ANGE_ASSISTANT_ENABLED", "false")

@@ -34,6 +34,13 @@ class LocalWorkerFailureRecovery:
             return "missing"
         if str(job.get("status") or "") in _TERMINAL_STATUSES:
             return "terminal"
+        if job['stage'] != message.stage or int(job.get('attempt_count') or 0) > message.attempt:
+            return "stale"
+        if (message.stage in {"video_submit", "video_poll", "asset_import"} and job.get('provider') == 'agnes_video'
+                and (job.get('claim_expires_at') or job.get('error_code') == 'video_submit_dispatch_pending')):
+            # Receipt/lease reconciliation belongs to the dispatcher. A repeat
+            # of the old submit message is neither a new submit nor a failure.
+            return "reconciliation_pending"
         if self._can_resume(job, message.stage) and message.attempt < int(job.get("max_attempts") or 1):
             return self._schedule_retry(job, message, error)
         return self._fail_terminal(job, message, error)
@@ -50,6 +57,13 @@ class LocalWorkerFailureRecovery:
             return "missing"
         if str(job.get("status") or "") in _TERMINAL_STATUSES:
             return "terminal"
+        if job['stage'] != message.stage or int(job.get('attempt_count') or 0) > message.attempt:
+            return "stale"
+        if (message.stage in {"video_submit", "video_poll", "asset_import"} and job.get('provider') == 'agnes_video'
+                and (job.get('claim_expires_at') or job.get('error_code') == 'video_submit_dispatch_pending')):
+            # Receipt/lease reconciliation belongs to the dispatcher. A repeat
+            # of the old submit message is neither a new submit nor a failure.
+            return "reconciliation_pending"
         if is_pollinations_video_job(job):
             # Pollinations 的同阶段守护负责区分在途提交和已保存的收据。
             return "stale" if job["stage"] != message.stage else "watchdog_pending"

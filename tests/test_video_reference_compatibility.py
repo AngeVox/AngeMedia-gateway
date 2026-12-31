@@ -18,12 +18,13 @@ from angemedia_gateway.services.video_generation import create_video
 class VideoReferenceCompatibilityTest(ReferenceQueueFixture, unittest.TestCase):
     def run_api(self, req):
         provider = AgnesVideoProvider('fixture-api-key', 'https://agnes.invalid/v1', poll_interval=0, max_poll_time=1)
-        request = AsyncMock(side_effect=[{'video_id': 'compat-'+req.model, 'status': 'queued'},
-                                        {'status': 'completed', 'video_url': 'https://cdn.example.test/output.mp4'}])
-        with patch.object(provider, '_request_json', new=request):
+        output_field = 'url' if req.model in (PAID, FLASH) else 'video_url'
+        request = AsyncMock(side_effect=[{'video_id': 'compat-'+req.model, 'task_id': 'upstream-task-'+req.model, 'status': 'queued'},
+                                        {'status': 'completed', output_field: 'https://cdn.example.test/output.mp4'}])
+        with patch.object(provider, '_request_json', new=request), patch('angemedia_gateway.config.AUTO_DOWNLOAD_GENERATED',False):
             result = asyncio.run(create_video(req, agnes_video_provider=provider,
                 builtin_provider_enabled_func=lambda provider: True,
-                localize_video_result_func=AsyncMock(side_effect=lambda value: dict(value))))
+                localize_video_result_func=AsyncMock(side_effect=lambda value, **kwargs: dict(value))))
         return result, request
 
     def test_actual_post_routes_are_one_public_and_one_admin_route(self):

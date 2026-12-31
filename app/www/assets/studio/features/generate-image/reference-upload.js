@@ -42,8 +42,9 @@ function changedSelectionError() {
 
 export function createReferenceUpload({ target, multiple = false, maxFiles = 1, role = 'reference' }) {
   let selectedFiles = [];
+  let selectionError = null;
   let uploadedPaths = [];
-  let previewUrl = null;
+  let previewUrls = [];
   let preparing = null;
   let disposed = false, suspended = false, selectionVersion = 0;
 
@@ -61,8 +62,9 @@ export function createReferenceUpload({ target, multiple = false, maxFiles = 1, 
   const removeBtn = el('button', {
     type: 'button',
     class: 'btn btn-secondary btn-sm',
-    textContent: '×',
+    textContent: t('generateImage.uploadRemove'),
     title: t('generateImage.uploadRemove'),
+    ariaLabel: t('generateImage.uploadRemove'),
   });
   const statusText = el('span', { class: 'ref-upload-status field-help' });
   const fileInput = el('input', {
@@ -70,16 +72,21 @@ export function createReferenceUpload({ target, multiple = false, maxFiles = 1, 
     accept: role === 'markup' ? 'image/png,.png' : UPLOAD_ACCEPT,
     multiple,
     class: 'ref-upload-input',
+    ariaLabel: t(multiple ? 'picker.chooseFiles' : 'picker.chooseFile'),
   });
 
-  const previewImg = el('img', { class: 'ref-upload-thumb', alt: '' });
-  mount(preview, previewImg, fileInfo, removeBtn);
-  mount(target, el('div', { class: 'ref-upload-control' }, fileInput, preview, statusText));
+  const previewGrid = el('div', { class: 'reference-upload-grid' });
+  mount(preview, previewGrid, fileInfo, removeBtn);
+  const fileCaption = el('span',{class:'reference-file-caption',ariaHidden:true},t('picker.noFile'));
+  const fileChooser = el('div',{class:'reference-file-chooser'},
+    el('span',{class:'reference-file-action',ariaHidden:true},t(multiple ? 'picker.chooseFiles' : 'picker.chooseFile')),
+    fileCaption,fileInput);
+  mount(target, el('div', { class: 'ref-upload-control' }, fileChooser, preview, statusText));
 
   function releasePreviewUrl() {
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-    previewUrl = null;
-    previewImg.src = '';
+    previewUrls.forEach(url => URL.revokeObjectURL(url));
+    previewUrls = [];
+    mount(previewGrid);
   }
 
   function resetPreview() {
@@ -87,12 +94,41 @@ export function createReferenceUpload({ target, multiple = false, maxFiles = 1, 
     preparing = null;
     releasePreviewUrl();
     selectedFiles = [];
+    selectionError = null;
     uploadedPaths = [];
     preview.hidden = true;
-    previewImg.src = '';
+
     fileInfo.textContent = '';
     statusText.textContent = '';
     fileInput.value = '';
+    fileCaption.textContent = t('picker.noFile');
+  }
+
+  function rejectSelection(message, files) {
+    resetPreview();
+    // An errored optional reference must not silently become text-only generation.
+    selectionError = message;
+    preview.hidden = false; // Keep the remove button available.
+    fileCaption.textContent = files.length === 1 ? files[0].name : t('picker.fileCount').replace('{count}',String(files.length));
+    fileInfo.textContent = files.length === 1 ? files[0].name : String(files.length) + " " + t("generateImage.referenceFiles");
+    statusText.textContent = message;
+    fileCaption.textContent = t('picker.invalidFiles');
+  }
+
+  function renderPreviews() {
+    if (suspended) return;
+    mount(previewGrid, ...selectedFiles.map((file,index)=>{
+      const url = URL.createObjectURL(file);
+      previewUrls.push(url);
+      const frame = el('div',{class:'reference-thumbnail'});
+      const image = el('img',{class:'ref-upload-thumb', alt:file.name, src:url, loading:'lazy', decoding:'async',
+        onerror:()=>mount(frame,el('span',{class:'reference-thumb-empty'},t('picker.previewUnavailable')))});
+      mount(frame,image);
+      return el('article',{class:'reference-selected-card'},
+        frame,el('div',{class:'reference-card-meta'},
+          el('span',{class:'reference-card-order'},String(index+1).padStart(2,'0')),
+          el('span',{class:'reference-card-name',title:file.name},file.name)));
+    }));
   }
 
   function showPreview(files) {
@@ -100,15 +136,14 @@ export function createReferenceUpload({ target, multiple = false, maxFiles = 1, 
     preparing = null;
     releasePreviewUrl();
     selectedFiles = files;
+    selectionError = null;
     uploadedPaths = [];
-    if (files[0] && !suspended) {
-      previewUrl = URL.createObjectURL(files[0]);
-      previewImg.src = previewUrl;
-    }
+    renderPreviews();
     const total = files.reduce((sum, file) => sum + Number(file.size || 0), 0);
+    fileCaption.textContent = files.length === 1 ? files[0].name : t('picker.fileCount').replace('{count}',String(files.length));
     fileInfo.textContent = files.length === 1
       ? files[0].name + ' (' + formatBytes(total) + ')'
-      : String(files.length) + ' ' + t('generateImage.referenceFiles') + ' (' + formatBytes(total) + ')';
+      : t('picker.uploadOrder') + ' · ' + String(files.length) + ' ' + t('generateImage.referenceFiles') + ' (' + formatBytes(total) + ')';
     statusText.textContent = '';
     preview.hidden = false;
   }
@@ -122,19 +157,16 @@ export function createReferenceUpload({ target, multiple = false, maxFiles = 1, 
     }
     const limit = selectionLimit();
     if (files.length > limit) {
-      resetPreview();
-      statusText.textContent = t('generateImage.uploadTooMany').replace('{count}', String(limit));
+      rejectSelection(t('generateImage.uploadTooMany').replace('{count}', String(limit)), files);
       return;
     }
     if (files.some((file) => file.size > UPLOAD_MAX_BYTES)) {
-      resetPreview();
-      statusText.textContent = t('generateImage.uploadTooLarge');
+      rejectSelection(t('generateImage.uploadTooLarge'), files);
       return;
     }
     const isAllowed = role === 'markup' ? file => /\.png$/i.test(file.name) : isSupportedImage;
     if (files.some((file) => !isAllowed(file))) {
-      resetPreview();
-      statusText.textContent = t(role === 'markup' ? 'generateImage.image_markup_overlay_unreadable' : 'generateImage.uploadInvalidType');
+      rejectSelection(t(role === 'markup' ? 'generateImage.image_markup_overlay_unreadable' : 'generateImage.uploadInvalidType'), files);
       return;
     }
     showPreview(files);
@@ -173,6 +205,7 @@ export function createReferenceUpload({ target, multiple = false, maxFiles = 1, 
 
   async function prepare(files = selectedFiles, limit = selectionLimit(), isActive = () => true, version = selectionVersion) {
     if (disposed || suspended) throw changedSelectionError();
+    if (selectionError) throw new ApiError(selectionError);
     if (!files.length) return multiple ? [] : null;
     if (!isCurrent(files, version, isActive)) throw changedSelectionError();
     if (uploadedPaths.length === files.length) return multiple ? [...uploadedPaths] : uploadedPaths[0];
@@ -197,7 +230,8 @@ export function createReferenceUpload({ target, multiple = false, maxFiles = 1, 
 
   function capture(isActive = () => true) {
     const files = selectedFiles, limit = selectionLimit(), version = selectionVersion;
-    return () => prepare(files, limit, isActive, version);
+    const error = selectionError;
+    return () => error ? Promise.reject(new ApiError(error)) : prepare(files, limit, isActive, version);
   }
 
   function suspend() {
@@ -206,16 +240,13 @@ export function createReferenceUpload({ target, multiple = false, maxFiles = 1, 
     selectionVersion += 1;
     preparing = null;
     releasePreviewUrl();
-    statusText.textContent = '';
+    statusText.textContent = selectionError || '';
   }
 
   function resume() {
     if (disposed || !suspended) return;
     suspended = false;
-    if (selectedFiles[0]) {
-      previewUrl = URL.createObjectURL(selectedFiles[0]);
-      previewImg.src = previewUrl;
-    }
+    renderPreviews();
   }
 
   function dispose() {
@@ -227,5 +258,5 @@ export function createReferenceUpload({ target, multiple = false, maxFiles = 1, 
     fileInput.disabled = removeBtn.disabled = true;
   }
 
-  return { prepare, capture, value, hasPendingFile, clear: resetPreview, suspend, resume, dispose };
+  return { prepare, capture, value, hasPendingFile, pendingCount: () => selectedFiles.length, hasSelectionError: () => !!selectionError, clear: resetPreview, suspend, resume, dispose };
 }

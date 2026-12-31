@@ -32,7 +32,7 @@ api.get=async()=>({limits:{max_files:1}});api.upload=async()=>({data:[{url_path:
 upload.dispose();upload.dispose();upload.resume();input.files=[file('late.png')];stale();
 assert.deepEqual(created,['blob:fixture-0']);assert.deepEqual(revoked,created);assert.equal(upload.hasPendingFile(),false);
 assert.equal(upload.value(),null);assert.equal(input.value,'');assert.equal(input.disabled,true);assert.equal(input.listeners.change,undefined);
-assert.equal(walk(target,n=>n.tagName==='img')[0].src,'');await assert.rejects(upload.prepare());
+assert.equal(walk(target,n=>n.tagName==='img').length,0);await assert.rejects(upload.prepare());
 """)
 
     def test_suspend_preserves_draft_and_confirmed_prefix_with_no_automatic_upload(self):
@@ -42,8 +42,8 @@ api.get=async()=>({limits:{max_files:1}});const names=[];let fail=true;api.uploa
  const name=body.get('files').name;names.push(name);if(name==='b.png'&&fail){fail=false;throw new Error('fixture');}
  return {data:[{url_path:'/uploads/'+name}]};};
 await assert.rejects(upload.prepare());const old=upload.capture();upload.suspend();upload.suspend();
-assert.equal(upload.hasPendingFile(),true);assert.deepEqual(upload.value(),['/uploads/a.png']);assert.deepEqual(revoked,['blob:fixture-0']);
-await assert.rejects(upload.prepare());upload.resume();upload.resume();assert.equal(created.length,2);assert.equal(names.length,2);
+assert.equal(upload.hasPendingFile(),true);assert.deepEqual(upload.value(),['/uploads/a.png']);assert.deepEqual(revoked,['blob:fixture-0','blob:fixture-1']);
+await assert.rejects(upload.prepare());upload.resume();upload.resume();assert.equal(created.length,4);assert.equal(names.length,2);
 await assert.rejects(old());assert.deepEqual(await upload.prepare(),['/uploads/a.png','/uploads/b.png']);
 assert.deepEqual(names,['a.png','b.png','b.png']);upload.dispose();assert.deepEqual(revoked,created);
 """)
@@ -101,6 +101,42 @@ for(const media of ['image','video'])for(const boundary of ['route','rebuild']){
  if(boundary==='route')route('#/jobs');else {router.createRenderScope(content);mutations();}
  assert.equal(revoked.length,before+1);assert.equal(input.value,'');assert.equal(input.disabled,true);
  mutations();assert.equal(observers.size,0);
+}
+""")
+
+    def test_creator_picker_late_results_cancel_on_route_rebuild_and_suspend(self):
+        self.run_case(r"""
+for(const media of ['image','video'])for(const boundary of ['route','rebuild','suspend'])
+for(const failure of [false,true]){
+ await creator(media);
+ const browse=()=>controls(content).find(n=>n.textContent===t('picker.open'));
+ const picker=()=>walk(content,n=>hasClass(n,'asset-picker-results'))[0];
+ const firstPicker=picker(),held=deferred(),requests=[];let signal;
+ const before=api.get;
+ api.get=(path,options={})=>{
+  if(!path.startsWith('/assets?'))return before(path,options);
+  requests.push(path);signal=options.signal;return held.promise;
+ };
+ const firstBrowse=browse();assert.ok(firstBrowse);firstBrowse.listeners.click();await flush();
+ assert.deepEqual(requests,['/assets?media_type=image&limit=40&offset=0']);
+ assert.equal(signal.aborted,false);assert.equal(firstPicker.children.length,0);
+ if(boundary==='route'){route('#/jobs');content.textContent='Current jobs page';}
+ else if(boundary==='rebuild'){router.createRenderScope(content);mutations();content.textContent='Replacement';}
+ else transition('pagehide',true);
+ assert.equal(signal.aborted,true);assert.equal(firstBrowse.textContent,t('picker.open'));
+ if(failure)held.reject(new Error('late page failure'));
+ else held.resolve({data:[{id:'late',media_type:'image',url_path:'/uploads/late.png',prompt:'Obsolete reference'}],total:1});
+ await flush();
+ assert.equal(firstPicker.children.length,0);assert.equal(toasts.children.length,0);
+ assert.deepEqual(requests,['/assets?media_type=image&limit=40&offset=0']);
+ if(boundary==='route')assert.equal(content.textContent,'Current jobs page');
+ if(boundary==='rebuild')assert.equal(content.textContent,'Replacement');
+ if(boundary==='suspend'){
+  transition('pageshow',true);
+  assert.equal(firstBrowse.textContent,t('picker.open'));assert.equal(firstPicker.children.length,0);
+  route('#/jobs');
+ }
+ assert.equal(observers.size,0);
 }
 """)
 

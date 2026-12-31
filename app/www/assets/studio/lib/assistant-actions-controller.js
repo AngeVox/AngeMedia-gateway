@@ -29,8 +29,10 @@ export class AssistantActionsController {
   }
   accept(action) {
     const previous = this.state.items.find((item) => item.id === action.id);
-    if (previous && (previous.version > action.version || (previous.version === action.version
-      && ['submitted', 'revoked'].includes(previous.status) && action.status === 'draft'))) return previous;
+    if (previous && (previous.current_version > action.current_version
+      || (previous.current_version === action.current_version && previous.version > action.version)
+      || (previous.version === action.version && ['submitted', 'revoked'].includes(previous.status)
+        && action.status === 'draft'))) return previous;
     if (previous?.job?.id === action.job?.id && terminal(previous?.job?.status) && ['queued', 'running'].includes(action.job?.status)) {
       action = { ...action, job: previous.job };
     }
@@ -90,6 +92,12 @@ export class AssistantActionsController {
       if (!this.alive(epoch)) return false;
       const current = this.accept(result.action);
       this.state.items = this.state.items.map((item) => item.id === current.id ? current : item);
+      if (result.action.status === 'superseded') {
+        // A committed older revision isn't the current draft. Refresh, never replay a write.
+        this.state.errors.set(action.id, 'action_version_conflict'); this.emit();
+        try { await this.read(action.id, epoch); } catch (error) { if (this.alive(epoch)) this.fail(error); }
+        return false;
+      }
       this.editing.delete(action.id); return true;
     } catch (error) {
       if (!this.alive(epoch)) return false;

@@ -5,7 +5,8 @@ import { t } from './i18n.js';
 import { el } from './components/dom.js';
 import { languageSwitch } from './components/language-switch.js';
 import { openAssistantChat } from './components/assistant-chat.js?v=assistant-conversation-1';
-import { getTheme, toggleTheme } from './lib/theme.js';
+import { getLayout } from './lib/theme.js';
+import { appearanceSwitch } from './components/appearance-switch.js';
 
 const NAV = [
   { hash: '#/dashboard', key: 'nav.dashboard', group: 'studio' },
@@ -20,6 +21,28 @@ const NAV = [
 
 let shellRendered = false;
 const COMPACT_NAV = '(max-width: 1100px)';
+const NAV_GROUP_PREF = 'studio_collapsed_nav_groups';
+const NAV_GROUPS = [...new Set(NAV.map(item => item.group))];
+
+function readCollapsedNavGroups() {
+  try {
+    const value = JSON.parse(sessionStorage.getItem(NAV_GROUP_PREF) || '[]');
+    return new Set(Array.isArray(value) ? value.filter(group => NAV_GROUPS.includes(group)) : []);
+  } catch (_) {
+    return new Set();
+  }
+}
+
+function rememberNavGroup(group, open) {
+  const collapsed = readCollapsedNavGroups();
+  if (open) collapsed.delete(group);
+  else collapsed.add(group);
+  try {
+    sessionStorage.setItem(NAV_GROUP_PREF, JSON.stringify([...collapsed]));
+  } catch (_) {
+    // A blocked preference store must not prevent using the navigation.
+  }
+}
 
 function closeCompactNav() {
   const menu = document.querySelector('.nav-disclosure');
@@ -47,16 +70,27 @@ function renderNav() {
   const nav = document.querySelector('.sidebar-nav');
   if (!nav) return;
   nav.textContent = '';
-  let lastGroup = '';
-  NAV.forEach((item) => {
-    if (item.group !== lastGroup) {
-      nav.appendChild(el('p', { class: 'nav-group' }, t(`navGroup.${item.group}`)));
-      lastGroup = item.group;
-    }
-    nav.appendChild(el('a', { class: 'nav-item', href: item.hash, dataset: { route: item.hash } },
-      el('span', { class: 'nav-marker' }),
-      el('span', { class: 'nav-label' }, t(item.key)),
-    ));
+  const collapsed = readCollapsedNavGroups();
+  NAV_GROUPS.forEach(group => {
+    const groupNode = el('details', {
+      class: 'nav-section',
+      dataset: { group },
+      open: getLayout() === 'classic' || !collapsed.has(group),
+    },
+      el('summary', { class: 'nav-group' },
+        el('span', { class: 'nav-group-name' }, t(`navGroup.${group}`)),
+        el('span', { class: 'nav-group-current', hidden: true }),
+      ),
+      el('div', { class: 'nav-group-links' }, NAV.filter(item => item.group === group).map(item =>
+        el('a', { class: 'nav-item', href: item.hash, dataset: { route: item.hash } },
+          el('span', { class: 'nav-label' }, t(item.key)),
+        ),
+      )),
+    );
+    groupNode.addEventListener('toggle', () => {
+      if (getLayout() === 'modern') rememberNavGroup(group, groupNode.open);
+    });
+    nav.appendChild(groupNode);
   });
 }
 
@@ -93,6 +127,17 @@ export function renderShell() {
     ),
   );
   renderNav();
+  document.addEventListener('studio-layout-change', () => {
+    const collapsed = readCollapsedNavGroups();
+    sidebar.querySelectorAll('.nav-section').forEach(section => {
+      const activeControl = section.contains(document.activeElement);
+      section.open = getLayout() === 'classic' || !collapsed.has(section.dataset.group);
+      if (!section.open && activeControl) section.querySelector('summary').focus();
+      if (getLayout() === 'classic' && document.activeElement === section.querySelector('summary')) {
+        (section.querySelector('.nav-item.active') || section.querySelector('.nav-item'))?.focus();
+      }
+    });
+  });
   // 同一份导航在窄屏展开，宽屏平铺；切换宽度时不保留隐藏的焦点。
   const compactNav = window.matchMedia(COMPACT_NAV);
   const navMenu = sidebar.querySelector('.nav-disclosure');
@@ -108,25 +153,15 @@ export function renderShell() {
     wasCompact = event.matches;
     navMenu.open = !event.matches;
     if (restoreFocus) {
-      const target = event.matches ? navMenu.querySelector('summary') :
-        navMenu.querySelector('.nav-item.active') || navMenu.querySelector('.nav-item');
-      target.focus();
+      const active = navMenu.querySelector('.nav-item.active') || navMenu.querySelector('.nav-item');
+      const section = active?.closest('.nav-section');
+      const target = event.matches ? navMenu.querySelector('.nav-menu-summary') :
+        section && !section.open ? section.querySelector('summary') : active;
+      target?.focus();
     }
   });
 
   topbar.textContent = '';
-  const themeButton = topAction({
-    label: t('topbar.theme'),
-    icon: 'Aa',
-    title: getTheme() === 'dark' ? t('theme.toLight') : t('theme.toDark'),
-    onClick: () => {
-      const next = toggleTheme();
-      const title = next === 'dark' ? t('theme.toLight') : t('theme.toDark');
-      themeButton.title = title;
-      themeButton.setAttribute('aria-label', title);
-    },
-  });
-
   const assistantButton = topAction({
     label: t('topbar.assistant'),
     icon: 'AI',
@@ -169,7 +204,7 @@ export function renderShell() {
       ),
       assistantButton,
       diagnosticsButton,
-      themeButton,
+      appearanceSwitch(),
       languageSwitch(),
       accountButton,
       logoutButton,
@@ -198,6 +233,13 @@ export function updateActiveNav() {
       a.setAttribute('aria-current', 'page');
       currentLabel = a.textContent;
     } else a.removeAttribute('aria-current');
+  });
+  document.querySelectorAll('.nav-section').forEach(section => {
+    const active = section.querySelector('.nav-item.active');
+    section.classList.toggle('contains-current', Boolean(active));
+    const indicator = section.querySelector('.nav-group-current');
+    indicator.hidden = !active;
+    indicator.textContent = active ? active.textContent : '';
   });
   const label = document.querySelector('.nav-current');
   if (label) label.textContent = currentLabel;

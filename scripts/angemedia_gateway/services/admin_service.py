@@ -7,6 +7,8 @@ from typing import Any
 
 from .. import config as C
 from ..runtime import refresh_runtime
+from ..providers.catalog.snapshot import CatalogSnapshotUnavailable, get_catalog
+from .provider_runtime_config import ProviderRuntimeConfigService
 from ..providers.runtime_config import resolve_provider_runtime_config
 from ..security import generate_gateway_key
 from .assistant_config_service import assistant_config_summary
@@ -15,8 +17,8 @@ from ..repositories.settings import (
     BUILTIN_PROVIDER_CONFIG_KEYS,
     builtin_provider_enabled,
     config_snapshot,
-    delete_custom_provider as delete_custom_provider_state,
     get_config,
+    delete_custom_provider as delete_custom_provider_state,
     list_custom_providers,
     set_builtin_provider_enabled,
     set_config_many,
@@ -25,78 +27,11 @@ from ..repositories.settings import (
 )
 
 
-BUILTIN_PROVIDER_META: list[dict[str, Any]] = [
-    {
-        "id": "siliconflow",
-        "name": "SiliconFlow",
-        "provider_type": "built_in_image",
-        "category": "图片",
-        "aliases": ["kolors"],
-        "default_model": "Kwai-Kolors/Kolors",
-        "sort_order": 10,
-        "description": "默认链路首选，适合通用文生图。",
-    },
-    {
-        "id": "modelscope",
-        "name": "ModelScope",
-        "provider_type": "built_in_image",
-        "category": "图片",
-        "aliases": ["qwen", "flux", "z-image", "z-turbo"],
-        "default_model": "Qwen/Qwen-Image-2512",
-        "sort_order": 20,
-        "description": "承载 Qwen、FLUX、Z-Image 等默认图片模型。",
-    },
-    {
-        "id": "pollinations",
-        "name": "Pollinations",
-        "provider_type": "built_in_image",
-        "category": "图片",
-        "aliases": ["pollinations"],
-        "default_model": C.POLLINATIONS_DEFAULT_MODEL,
-        "sort_order": 90,
-        "description": "实验性图片渠道，默认关闭，不在默认链中。",
-    },
-    {
-        "id": "agnes_image",
-        "name": "Agnes Image",
-        "provider_type": "built_in_image",
-        "category": "图片",
-        "aliases": ["agnes-image", "agnes-2.5", "agnes-2.1", "agnes-2.0"],
-        "default_model": C.AGNES_IMAGE_MODEL,
-        "sort_order": 40,
-        "description": "Agnes 图片模型，需要 Agnes 密钥。",
-    },
-    {
-        "id": "openai_image",
-        "name": "OpenAI-compatible Image",
-        "provider_type": "built_in_image",
-        "category": "图片",
-        "aliases": ["openai-image", "gpt-image-2.5-sunburst", "openai-flare", "gpt-image-2"],
-        "default_model": C.OPENAI_IMAGE_MODEL,
-        "sort_order": 50,
-        "description": "显式 OpenAI-compatible 图片渠道，不进入免费默认链路。",
-    },
-    {
-        "id": "agnes_video",
-        "name": "Agnes Video",
-        "provider_type": "built_in_video",
-        "category": "视频",
-        "aliases": ["agnes-video-2.5", "agnes-video-v2.0"],
-        "default_model": "agnes-video-v2.0",
-        "sort_order": 60,
-        "description": "视频任务提交和状态查询渠道。",
-    },
-    {
-        "id": "mock",
-        "name": "Mock (测试)",
-        "provider_type": "built_in_image",
-        "category": "图片",
-        "aliases": ["mock"],
-        "default_model": "mock-model",
-        "sort_order": 99,
-        "description": "测试用 Mock Provider，返回固定测试图片，不发起任何外部请求。",
-    },
-]
+# UI ordering only. Routing, aliases, display names and account state are not defined here.
+_BUILTIN_STUDIO_ORDER = {"siliconflow": 10, "modelscope": 20, "agnes_image": 40,
+                         "openai_image": 50, "agnes_video": 60, "bytedance": 70,
+                         "pollinations": 90, "mock": 99}
+
 
 PROVIDER_TEMPLATES: list[dict[str, Any]] = [
     {
@@ -140,38 +75,49 @@ PROVIDER_TEMPLATES: list[dict[str, Any]] = [
 
 class AdminService:
     def builtin_configured(self, provider_id: str) -> bool:
-        if provider_id == "siliconflow":
-            return bool(get_config("SILICONFLOW_API_KEY", C.SILICONFLOW_API_KEY))
-        if provider_id == "modelscope":
-            return bool(get_config("MODELSCOPE_API_KEY", C.MODELSCOPE_API_KEY))
-        if provider_id == "pollinations":
-            return bool(resolve_provider_runtime_config(provider_id).api_key)
-        if provider_id == "openai_image":
-            fallback = os.getenv("OPENAI_API_KEY", C.OPENAI_IMAGE_API_KEY)
-            return bool(get_config("OPENAI_IMAGE_API_KEY", fallback))
-        if provider_id in {"agnes_image", "agnes_video"}:
-            return bool(get_config("AGNES_API_KEY", C.AGNES_API_KEY))
         if provider_id == "mock":
             return True
-        return False
+        if provider_id not in BUILTIN_PROVIDER_CONFIG_KEYS:
+            return False
+        if resolve_provider_runtime_config(provider_id).api_key:
+            return True
+        # The status view reports configured credentials even while execution
+        # is disabled. Older installs save these keys in the gateway settings.
+        legacy_key = {
+            "siliconflow": "SILICONFLOW_API_KEY", "modelscope": "MODELSCOPE_API_KEY",
+            "agnes_image": "AGNES_API_KEY", "agnes_video": "AGNES_API_KEY",
+            "openai_image": "OPENAI_IMAGE_API_KEY",
+        }.get(provider_id)
+        if not legacy_key:
+            return False
+        default = getattr(C, legacy_key)
+        if provider_id == "openai_image":
+            default = os.getenv("OPENAI_API_KEY", default)
+        return bool(get_config(legacy_key, default))
 
     def builtin_provider_rows(self) -> list[dict[str, Any]]:
+        catalog = get_catalog()
         rows: list[dict[str, Any]] = []
-        for meta in BUILTIN_PROVIDER_META:
-            enabled = builtin_provider_enabled(str(meta["id"]))
-            configured = self.builtin_configured(str(meta["id"]))
-            default_model = str(meta["default_model"])
-            if meta["id"] == "openai_image":
-                default_model = C.OPENAI_IMAGE_MODEL
-            elif meta["id"] == "agnes_image":
-                default_model = C.AGNES_IMAGE_MODEL
-            elif meta["id"] == "pollinations":
-                default_model = C.POLLINATIONS_DEFAULT_MODEL
+        for entry in catalog.providers:
+            # The installed adapters, not an editable UI label, decide which
+            # connections receive the local administrative projection.
+            if entry.id not in BUILTIN_PROVIDER_CONFIG_KEYS and entry.id != "mock":
+                continue
+            models = [m for m in catalog.models if m.provider == entry.id]
+            enabled = builtin_provider_enabled(entry.id)
+            configured = self.builtin_configured(entry.id)
+            media = "video" if entry.media_types == ("video",) else "image"
             rows.append({
-                **meta,
+                "id": entry.id,
+                "name": entry.display_name,
+                "provider_type": f"built_in_{media}",
+                "category": "视频" if media == "video" else "图片",
+                "description": entry.notes,
+                "aliases": list(dict.fromkeys(alias for m in models for alias in m.aliases)),
+                "sort_order": _BUILTIN_STUDIO_ORDER.get(entry.id, 100),
                 "type": "built_in",
                 "source": "built_in",
-                "default_model": default_model,
+                "default_model": ProviderRuntimeConfigService.default_model(entry.id, catalog),
                 "enabled": enabled,
                 "configured": configured,
                 "ready": bool(enabled and configured),
@@ -179,6 +125,7 @@ class AdminService:
                 "last_test_status": "configured" if configured else "missing_config",
                 "last_response_ms": 0,
             })
+        rows.sort(key=lambda row: row["sort_order"])
         return rows
 
     def custom_provider_status_rows(self) -> list[dict[str, Any]]:
@@ -261,9 +208,25 @@ class AdminService:
 
     def set_provider_enabled(self, provider_id: str, enabled: bool) -> dict[str, Any] | None:
         if provider_id in BUILTIN_PROVIDER_CONFIG_KEYS:
+            if enabled:
+                get_catalog()  # Enabling is never a degraded-catalog operation.
             set_builtin_provider_enabled(provider_id, enabled)
             refresh_runtime()
-            return self.provider_studio_summary(next((row for row in self.builtin_provider_rows() if row["id"] == provider_id), None))
+            try:
+                row = next((row for row in self.builtin_provider_rows() if row["id"] == provider_id), None)
+            except CatalogSnapshotUnavailable:
+                if enabled:
+                    raise
+                row = None
+            if row is None:
+                return {
+                    "id": provider_id, "enabled": builtin_provider_enabled(provider_id),
+                    "api_key_configured": self.builtin_configured(provider_id),
+                    "catalog_available": False,
+                }
+            return self.provider_studio_summary(row)
+        if enabled:
+            get_catalog()
         return self.provider_studio_summary(update_custom_provider_enabled(provider_id, enabled))
 
     def sort_provider(self, provider_id: str, sort_order: int) -> dict[str, Any]:

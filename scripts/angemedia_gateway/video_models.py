@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 AGNES_VIDEO_V20_MODEL = "agnes-video-v2.0"
+# This is the omitted-model API compatibility default, NOT an availability recommendation.
+# Studio orders current models first and never silently substitutes an old request.
 DEFAULT_AGNES_VIDEO_MODEL = AGNES_VIDEO_V20_MODEL
 AGNES_VIDEO_V25_MODEL = "agnes-video-2.5"
 AGNES_VIDEO_FLASH_MODEL = "agnes-video-2.5-flash"

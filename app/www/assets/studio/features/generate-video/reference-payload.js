@@ -7,7 +7,10 @@ export function publicReferenceSpec(model) {
   const spec = model?.ref_input_spec && typeof model.ref_input_spec === 'object' ? model.ref_input_spec : {};
   const formats = Array.isArray(spec.formats) ? spec.formats : [];
   const roles = Array.isArray(spec.roles) ? spec.roles : [];
-  return formats.includes('url') ? { roles, maxTotal: Number(spec.max_total || 1) } : null;
+  // The generic catalog's max_total counts all reference media; this form only
+  // collects images. Audio/video use their separate limits in media-inputs.js.
+  const maxImages = model?.video_contract?.max_images ?? spec.max_total ?? 1;
+  return formats.includes('url') ? { roles, maxTotal: Number(maxImages) } : null;
 }
 
 export function supportsReferenceImage(model) {
@@ -47,4 +50,21 @@ export function applyVideoReferences(payload, model, values, uploaded) {
     payload.images = combined;
     if (!mode || mode === 'text') payload.mode = 'reference';
   }
+}
+
+
+// Project only operation, mode and counts. Reuse the submission role rules with
+// local placeholders; never prepare, upload, send or read the reference pixels.
+export function videoReferenceContext(model, values, pendingCount, mediaValues, applyMedia, mode) {
+  let payload = mode ? { mode } : {};
+  const uploaded = Array.from({ length: pendingCount }, () => 'placeholder');
+  applyVideoReferences(payload, model, values, publicReferenceSpec(model) ? uploaded : uploaded[0]);
+  applyMedia(payload, model, mediaValues);
+  const roles = {};
+  if (payload.image) roles.first_frame = 1;
+  for (const role of ['first_frame', 'last_frame']) if (payload[role]) roles[role] = 1;
+  for (const role of ['images', 'audios', 'videos']) if (payload[role]?.length) roles[role] = payload[role].length;
+  const effectiveMode = Object.keys(roles).length ? (roles.first_frame || roles.last_frame ? 'keyframe' : 'reference')
+    : ['text', 'keyframe', 'reference'].includes(payload.mode) ? payload.mode : 'text';
+  return { operation: effectiveMode === 'text' ? 'text_to_video' : 'image_to_video', mode: effectiveMode, roles };
 }

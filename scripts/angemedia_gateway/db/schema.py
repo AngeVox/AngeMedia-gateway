@@ -5,6 +5,7 @@ import sqlite3
 from contextlib import closing
 
 from ..helpers import now_iso
+from .catalog_snapshots import require_catalog_schema
 from .connection import db_connect
 from .migrations import BASE_SCHEMA_VERSIONS, run_migrations
 from .assistant_runtime import ensure_assistant_base_schema
@@ -58,6 +59,7 @@ def init_db() -> None:
                 local_path TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_uploads_filename ON uploads(filename);
             CREATE TABLE IF NOT EXISTS assistant_plans (
                 id TEXT PRIMARY KEY,
                 original_prompt TEXT NOT NULL,
@@ -169,10 +171,18 @@ def init_db() -> None:
         # 旧库可能已有迁移标记但缺少基础兼容列；先补齐再建立依赖这些列的新约束。
         ensure_columns(conn)
         run_migrations(conn)
+        require_catalog_schema(conn)
         ensure_columns(conn)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_video_origin_receipt "
+                     "ON video_job_origins(external_task_digest,connection_digest)")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_jobs_kind_request_hash_created_at "
             "ON jobs(kind, request_hash, created_at)"
+        )
+        # Keep recovery cost independent of completed jobs and unrelated queues.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_queued_video_stage_reconcile ON jobs(updated_at,id) "
+            "WHERE kind='video' AND provider='agnes_video' AND status='running' AND stage IN ('video_submit','video_poll','asset_import')"
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_assistant_messages_session_created_at "
@@ -182,6 +192,11 @@ def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_assistant_runs_session_created_at "
             "ON assistant_runs(session_id, created_at)"
         )
+
+
+    # Validate/seed after the bootstrap transaction has released its write lock.
+    from ..providers.catalog.snapshot import ensure_catalog_initialized
+    ensure_catalog_initialized()
 
 
 def ensure_columns(conn: sqlite3.Connection) -> None:
@@ -198,6 +213,9 @@ def ensure_columns(conn: sqlite3.Connection) -> None:
             "job_id": "TEXT",
         },
         "video_tasks": {
+            "owner_job_id": "TEXT",
+            "owner_asset_id": "TEXT",
+            "ambiguous": "INTEGER NOT NULL DEFAULT 0",
             "provider": "TEXT",
             "duration_ms": "INTEGER NOT NULL DEFAULT 0",
         },
@@ -213,6 +231,19 @@ def ensure_columns(conn: sqlite3.Connection) -> None:
             "job_id": "TEXT",
         },
         "jobs": {
+            # A migration marker from an older installation is not proof of
+            # these baseline columns. Missing values remain unknown.
+            "provider": "TEXT",
+            "model": "TEXT",
+            "prompt": "TEXT",
+            "input_json": "TEXT",
+            "output_json": "TEXT",
+            "error_code": "TEXT",
+            "error_message": "TEXT",
+            "external_task_id": "TEXT",
+            "started_at": "TEXT",
+            "completed_at": "TEXT",
+            "duration_ms": "INTEGER",
             "request_hash": "TEXT",
             "request_hash_version": "INTEGER",
             "error_category": "TEXT",

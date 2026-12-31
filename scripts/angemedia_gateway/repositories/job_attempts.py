@@ -52,14 +52,17 @@ def create_job_attempt(
         return insert(connection)
 
 
-def list_job_attempts(job_id: str, *, limit: int | None = None) -> list[dict[str, Any]]:
+def list_job_attempts(job_id: str, *, limit: int | None = None,
+                      conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
     if limit is not None and (type(limit) is not int or not 1 <= limit <= 100):
         raise ValueError("尝试记录数量须为1到100")
-    with closing(db_connect()) as conn:
-        rows = conn.execute(
-            "SELECT * FROM job_attempts WHERE job_id=? ORDER BY attempt_number" + (" DESC LIMIT ?" if limit is not None else ""),
-            (job_id, limit) if limit is not None else (job_id,),
-        ).fetchall()
+    sql = "SELECT * FROM job_attempts WHERE job_id=? ORDER BY attempt_number" + (" DESC LIMIT ?" if limit is not None else "")
+    params = (job_id, limit) if limit is not None else (job_id,)
+    if conn is not None:
+        rows = conn.execute(sql, params).fetchall()
+    else:
+        with closing(db_connect()) as connection:
+            rows = connection.execute(sql, params).fetchall()
     if limit is not None:
         rows = list(reversed(rows))
     return [dict(row) for row in rows]

@@ -1,4 +1,5 @@
 import { t } from '../i18n.js';
+import { imageDiagnosticHint } from './image-diagnostic.js';
 import { formatDate, formatDuration } from './format.js';
 
 function humanize(value) {
@@ -33,7 +34,7 @@ export function displayJobProviderStatus(value) {
 
 export function displayJobEventType(value) {
   const key = String(value || '').toLowerCase();
-  if (key === 'image_task_late_receipt') return t('jobs.event.' + key);
+  if (['image_task_late_receipt', 'job_canceled_before_start'].includes(key)) return t('jobs.event.' + key);
   return label('events', value);
 }
 
@@ -44,6 +45,8 @@ export function displayJobErrorCategory(value) {
 }
 
 export function displayJobErrorHint(job) {
+  const observed = imageDiagnosticHint(job);
+  if (observed) return observed;
   const key = `jobDisplay.hints.${job?.error_code || ''}`;
   const translated = t(key);
   return translated !== key ? translated : job?.human_hint || '';
@@ -52,6 +55,16 @@ export function displayJobErrorHint(job) {
 export function showJobErrorMessage(job) {
   // 队列已满已有完整的本地化提示，技术记录仍保留诊断。
   return Boolean(job?.error_message) && job.error_code !== 'video_submit_queue_full';
+}
+
+export function showJobDetailErrorMessage(job) {
+  if (!showJobErrorMessage(job)) return false;
+  // These submission phases already have complete localized guidance. Suppress
+  // only the duplicated backend hint; preserve any distinct technical message.
+  const phase = ['image_submit_ambiguous', 'image_provider_result_unresolved', 'image_delivery_failed'];
+  const duplicateHint = job.kind === 'image' && phase.includes(job.error_code) &&
+    job.error_message === job.human_hint;
+  return !duplicateHint;
 }
 
 export function displayJobSummaryKey(value) {

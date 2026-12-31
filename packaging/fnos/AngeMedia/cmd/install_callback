@@ -98,7 +98,7 @@ else
   GATEWAY_KEY=""
 fi
 
-TMP_ENV="${ETC_FILE}.tmp.$$"
+TMP_ENV="$(mktemp "${ETC_FILE}.tmp.XXXXXXXX")"
 {
   write_env_value PROXY_HOST "0.0.0.0"
   write_env_value PROXY_PORT "$PORT"

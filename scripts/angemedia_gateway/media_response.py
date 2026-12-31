@@ -6,6 +6,7 @@ import binascii
 from typing import Any
 
 from .svg_output import SVG_MAX_BYTES, validate_static_svg
+from .image_validation import validate_image_bytes
 
 
 IMAGE_B64_MAX_BYTES = 25 * 1024 * 1024
@@ -34,15 +35,7 @@ def decode_svg_b64(value: Any, *, max_bytes: int = SVG_MAX_BYTES) -> bytes:
 def decode_image_b64(value: Any, *, max_bytes: int = IMAGE_B64_MAX_BYTES) -> tuple[bytes, str]:
     """有界解码生成图片并按真实文件头定格式，适配器和本地化共用。"""
     content = _decode_base64(value, max_bytes)
-    if content.startswith(b"\x89PNG\r\n\x1a\n"):
-        return content, ".png"
-    if content.startswith(b"\xff\xd8\xff"):
-        return content, ".jpg"
-    if content.startswith(b"RIFF") and len(content) >= 12 and content[8:12] == b"WEBP":
-        return content, ".webp"
-    if content.startswith((b"GIF87a", b"GIF89a")):
-        return content, ".gif"
-    raise RuntimeError("后端返回的 Base64 数据不是受支持的图片")
+    return content, validate_image_bytes(content, max_bytes=max_bytes)
 
 
 def openai_image_response(*, url: str | None = None, b64_json: str | None = None) -> dict[str, Any]:

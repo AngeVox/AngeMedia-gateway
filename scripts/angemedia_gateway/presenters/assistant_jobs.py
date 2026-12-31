@@ -16,6 +16,7 @@ _CATEGORIES = frozenset({'auth_failed', 'model_unavailable', 'content_filtered',
     'local_budget', 'action_authorization', 'provider_protocol', 'unsafe_remote_url', 'ambiguous_submit', 'provider_identity'})
 _STAGES = _STAGES | {'image_poll','image_import'}
 _ERRORS = _ERRORS | {'image_submit_ambiguous','image_submit_rejected','image_task_dispatch_pending',
+    'image_provider_result_unresolved','image_delivery_failed',
     'image_poll_timeout','image_import_timeout','image_generation_failed','image_query_retry','image_query_failed',
     'image_import_retry','image_task_result_missing','image_task_origin_unverified','image_task_connection_changed',
     'image_task_identity_changed','image_task_job_changed','image_task_receipt_changed',
@@ -27,7 +28,7 @@ _ERRORS = _ERRORS | {'pollinations_video_submit_unknown', 'pollinations_video_au
     'pollinations_video_result_unavailable', 'pollinations_video_timeout', 'pollinations_video_job_changed',
     'pollinations_video_connection_changed', 'pollinations_video_receipt_invalid'}
 _CATEGORIES = _CATEGORIES | {'local_timeout', 'task_failed', 'provider_response', 'billing', 'permission',
-    'auth', 'rate_limit', 'network', 'validation', 'queue_full'}
+    'auth', 'rate_limit', 'network', 'validation', 'queue_full', 'image_delivery'}
 
 
 def assistant_job_observation(job):

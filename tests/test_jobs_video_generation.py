@@ -1,5 +1,6 @@
 """视频提交路径接入 jobs 表的测试。"""
 from __future__ import annotations
+from video_fixture_support import MP4
 
 import copy
 import json
@@ -20,7 +21,6 @@ sys.path.insert(0, str(ROOT / "scripts"))
 os.environ.setdefault("ADMIN_USERNAME", "admin")
 os.environ.setdefault("ADMIN_DEFAULT_PASSWORD", "admin123456")
 os.environ.setdefault("PUBLIC_BASE_URL", "http://testserver")
-os.environ.setdefault("AUTO_DOWNLOAD_GENERATED", "false")
 os.environ.setdefault("SILICONFLOW_API_KEY", "sf-test-secret-value")
 TEST_SILICONFLOW_API_KEY = "sf-test-secret-value"
 
@@ -77,6 +77,8 @@ class _VideoJobTestBase(unittest.TestCase):
         C.SILICONFLOW_API_KEY = TEST_SILICONFLOW_API_KEY
         init_db()
         self.service = MediaService()
+        # Pin the remote-only contract even when another test imported config first.
+        self.enterContext(patch.object(C, "AUTO_DOWNLOAD_GENERATED", False))
         # 此文件验证编排/持久化；下载由专门的受控HTTP测试覆盖，不访问示例域名。
         self.enterContext(patch('angemedia_gateway.services.media_service.localize_video_result',
                                AsyncMock(side_effect=lambda result, **kwargs: copy.deepcopy(result))))
@@ -116,7 +118,7 @@ class _VideoJobTestBase(unittest.TestCase):
         return mock
 
     def _localized_video(self, task_id):
-        path = self._output_dir / (task_id + '.mp4'); path.write_bytes(b'fixture-video')
+        path = self._output_dir / (task_id + '.mp4'); path.write_bytes(MP4)
         return {'task_id': task_id, 'status': 'completed', 'video_url': 'http://testserver/generated/' + path.name,
                 'local_path': str(path), 'localized': True}
 
@@ -714,7 +716,7 @@ class VideoJobGetVideoUnchangedTest(_VideoJobTestBase):
             mock_av.poll_task = mock_poll
             result = await_compat(self.service.get_video("existing-task"))
         self.assertEqual(result["task_id"], "existing-task")
-        self.assertEqual(result["status"], "completed")
+        self.assertEqual((result["status"],result["provider_status"]), ("running","completed"))
 
 
 # 同步响应不增加job_id，内部执行记录在提交前建立。
@@ -941,7 +943,7 @@ class VideoJobPollTest(_VideoJobTestBase):
             mock_av.poll_task = mock_poll
             result = await_compat(self.service.get_video("poll-task-010"))
         self.assertEqual(result["task_id"], "poll-task-010")
-        self.assertEqual(result["status"], "completed")
+        self.assertEqual((result["status"],result["provider_status"]), ("running","completed"))
         self.assertNotIn('video_url', result)
         self.assertNotIn('some_extra', result)
         self.assertEqual(result['job_status'], 'running')
@@ -1084,7 +1086,7 @@ class VideoPollAssetJobIdTest(_VideoJobTestBase):
 
     def _make_video_file(self, name: str) -> Path:
         f = self._output_dir / name
-        f.write_bytes(b"\x00\x00\x00\x00")
+        f.write_bytes(MP4)
         return f
 
     def test_poll_completed_writes_asset(self) -> None:
@@ -1246,8 +1248,8 @@ class VideoPollAssetJobIdTest(_VideoJobTestBase):
         self.assertIn("local_path", call_result)
         self.assertIn("localized-video.mp4", call_result["local_path"])
 
-    def test_null_job_id_filled_by_poll(self) -> None:
-        """已有 asset.job_id=NULL 时，poll completed 补写 job_id（真实 DB 集成测试）。"""
+    def test_preexisting_unowned_asset_cannot_be_claimed_by_poll(self) -> None:
+        """同路径的未知归属旧作品不能因轮询而认领。"""
         from angemedia_gateway.state import save_asset
         # 1. 创建 job_id=NULL 的 asset
         save_asset(
@@ -1267,7 +1269,8 @@ class VideoPollAssetJobIdTest(_VideoJobTestBase):
              patch("angemedia_gateway.services.media_service.localize_video_result", mock_localize):
             mock_av.poll_task = mock_poll
             # 5. 调用 get_video
-            await_compat(self.service.get_video("fill-job-001"))
+            result = await_compat(self.service.get_video("fill-job-001"))
+            self.assertEqual((result["status"], result["provider_status"]), ("running", "completed"))
         # 6. 直接查询 DB
         import sqlite3
         conn = sqlite3.connect(str(self._db_path))
@@ -1277,12 +1280,12 @@ class VideoPollAssetJobIdTest(_VideoJobTestBase):
                 "SELECT COUNT(*) FROM assets WHERE relative_path = 'fill-video.mp4'"
             ).fetchone()[0]
             self.assertEqual(count, 1)
-            # job_id 已被补写
+            # 未认领旧记录，未覆盖作品元数据
             row = conn.execute(
                 "SELECT job_id FROM assets WHERE relative_path = 'fill-video.mp4'"
             ).fetchone()
             self.assertIsNotNone(row)
-            self.assertEqual(row[0], job_id)
+            self.assertIsNone(row[0])
         finally:
             conn.close()
 

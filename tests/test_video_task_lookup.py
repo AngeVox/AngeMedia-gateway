@@ -1,4 +1,5 @@
 """外部编号不等于任务身份；歧义、无记录与损坏标记都不得触发错误外查。"""
+from video_fixture_support import MP4
 import asyncio
 from contextlib import closing
 from types import SimpleNamespace
@@ -69,11 +70,11 @@ class VideoTaskLookupTest(TaskLookupFixture,unittest.TestCase):
         self.assertEqual(list_assets()[0]['id'],assets[0]['id']);provider.poll_task.assert_not_awaited()
         with closing(db_connect()) as conn:self.assertEqual(conn.execute('SELECT count(*) FROM job_submission_keys').fetchone()[0],1)
 
-    def test_cached_completed_result_is_readable_but_never_proves_original_account(self):
-        path=self.output/'cached.mp4';path.write_bytes(b'cached-video')
+    def test_unbound_cache_reference_cannot_claim_or_publish_an_unrelated_file(self):
+        path=self.output/'cached.mp4';path.write_bytes(MP4)
         upsert_video_task('sync-result','原结果','old-model','completed',{'video_url':'/generated/cached.mp4','local_path':str(path),'localized':True})
         provider,download=self.reader();result=self.query('sync-result',provider,download)
-        self.assertEqual(result['video_url'],'/generated/cached.mp4');self.assertTrue(result['localized'])
+        self.assertNotIn('video_url',result);self.assertFalse(result['localized'])
         self.assertTrue(result['record_only']);self.assertFalse(result['origin_verified']);self.assertNotIn('job_id',result)
         provider.poll_task.assert_not_awaited();download.assert_not_awaited()
 

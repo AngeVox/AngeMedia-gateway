@@ -256,7 +256,7 @@ class AssistantChatApiTest(unittest.TestCase):
         self.assert_safe(response.text)
 
 
-    def test_channel_connection_question_runs_async_connection_and_network_tools(self) -> None:
+    def test_disabled_compat_channel_help_never_runs_active_probes(self) -> None:
         self.login_admin()
         with (
             patch(
@@ -292,11 +292,12 @@ class AssistantChatApiTest(unittest.TestCase):
         body = response.json()
         self.assertEqual(body["run"]["skill_id"], "channel_config_advisor")
         tools = [item.get("tool") for item in body["timeline"] if item.get("type") == "tool"]
-        self.assertIn("provider_connection_test", tools)
-        self.assertIn("network_probe", tools)
-        self.assertIn("success", response.text)
-        connection_mock.assert_awaited_once_with("siliconflow")
-        network_mock.assert_awaited_once_with("siliconflow")
+        self.assertIn("channel_safe_summary", tools)
+        self.assertNotIn("provider_connection_test", tools)
+        self.assertNotIn("network_probe", tools)
+        self.assertIn("未运行主动探测", body["answer"])
+        connection_mock.assert_not_awaited()
+        network_mock.assert_not_awaited()
         self.assert_safe(response.text)
 
     def test_sensitive_input_is_sanitized(self) -> None:

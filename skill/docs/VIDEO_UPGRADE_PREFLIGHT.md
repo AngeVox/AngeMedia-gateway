@@ -31,7 +31,7 @@ python tools/video_upgrade_preflight.py --database "D:/path/to/angemedia.db"
 | `unverified_queued_task` / `unverified_legacy_task` | 已有外部任务但缺原来源证据；升级前在原环境盘点/收尾，不能凭当前配置自动认领 |
 | `submission_outcome_unknown` / `submission_unresolved` | 有开始/尝试但没有可靠提交结果；不能自动重提，也不能当成尚未执行 |
 | `recorded_submission_rejection` | 已失败的旧任务中，同一快照留有明确的原提交拒绝证据。保留记录；该项不阻塞盘点，也不授予重提或恢复权限 |
-| `existing_task_unresolved` | 本地失败不代表服务方结束；保留原任务及证据，单独核实远端结果 |
+| `existing_task_unresolved` | 本地任务已失败，渠道状态仍未知；保留原任务并在渠道后台核实结果 |
 | `invalid_*` | 原授权、执行摘要或载荷不一致；修复前核对证据，不能自动刷新签名或回填来源 |
 | `ambiguous_external_identity` | 同号匹配多个video job；与兼容GET的409边界一致，不按时间挑选 |
 | `cached_only_terminal_record` | 只有本地终态记录，不证明仍有job或原账户已验证；作品文件可用性另行核对 |

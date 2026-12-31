@@ -28,7 +28,7 @@ def recovery_state(job):
     if status == 'failed':
         if job.get('external_task_id'):
             return 'provider_failed' if (job.get('kind'),code) in {('video','video_generation_failed'),('image','image_generation_failed')} else 'existing_task_unresolved'
-        if code in {'video_submit_rejected', 'video_submit_queue_full', 'invalid_image_job_payload', 'invalid_video_job_payload',
+        if code in {'local_dispatch_exhausted_before_claim', 'video_submit_rejected', 'video_submit_queue_full', 'invalid_image_job_payload', 'invalid_video_job_payload',
                     'video_provider_disabled','video_execution_preparation_failed','image_submit_rejected'} or (job.get('kind') == 'video' and job.get('error_category') == 'action_authorization'
                     and str(code or '').startswith('action_execution_')):
             return 'submission_rejected'
@@ -49,8 +49,15 @@ def cancellation_reason(conn, job):
     if (job['status'] != 'queued' or job.get('started_at') or job.get('external_task_id')
             or int(job.get('attempt_count') or 0) != 0):
         return 'job_already_started'
-    if job.get('error_code') or job.get('claim_token') or job.get('claim_expires_at') or job.get('cancel_requested_at'):
+    if job.get('claim_token') or job.get('claim_expires_at') or job.get('cancel_requested_at'):
         return 'job_state_not_cancelable'
+    if job.get('error_code'):
+        # A proven catalog hold precedes the first claim. It cannot have reached the provider.
+        if job['error_code'] != 'catalog_snapshot_unavailable' or not conn.execute(
+            'SELECT 1 FROM job_catalog_holds WHERE job_id=? AND job_version=? AND stage=? AND attempt=1',
+            (job['id'], job['version'], job['stage']),
+        ).fetchone():
+            return 'job_state_not_cancelable'
     expected_stage = {'image': 'image_generate', 'video': 'video_submit'}.get(job['kind'])
     if not expected_stage or job['stage'] != expected_stage:
         return 'job_stage_not_cancelable'

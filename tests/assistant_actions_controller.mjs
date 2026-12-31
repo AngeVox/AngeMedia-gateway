@@ -63,6 +63,49 @@ test('revision response loss keeps original request key on an explicit identical
   finally { c.close(); }
 });
 
+test('superseded revision response refreshes only current proposal and preserves the edit intent', async () => {
+  const posts = [], reads = [];
+  const historical = { ...draft(), version: 2, current_version: 3, status: 'superseded',
+    review: { ...draft().review, request: { prompt: 'blue' } }, job: null };
+  const latest = { ...draft(), version: 3, current_version: 3, status: 'submitted',
+    review: { ...draft().review, request: { prompt: 'red' } }, job: { id: 'red-job', status: 'queued' } };
+  const c = await ready({ get: async (path) => {
+    if (path === '/admin/me') return { username: 'alice' };
+    if (path.endsWith('/' + id)) { reads.push(path); return { action: latest, csrf_token: response().csrf_token }; }
+    return response();
+  }, post: async (path, body) => { posts.push(body); return { created: false, action: historical }; } });
+  try {
+    c.edit(id, true);
+    assert.equal(await c.revise(draft(), { prompt: 'blue' }), false);
+    assert.equal(posts.length, 1); assert.deepEqual(posts[0].changes, { prompt: 'blue' });
+    assert.equal(reads.length, 1); assert.equal(c.editing.has(id), true);
+    assert.equal(c.state.items[0].review.request.prompt, 'red');
+    assert.equal(c.state.items[0].job.id, 'red-job');
+  } finally { c.close(); }
+});
+
+test('failed refresh after superseded replay cannot restore the previously actionable draft', async () => {
+  const stale = { ...draft(), version: 2, current_version: 2, status: 'draft' };
+  const historical = { ...draft(), version: 2, current_version: 4, status: 'superseded', job: null };
+  let posts = 0;
+  const c = await ready({ get: async (path) => {
+    if (path === '/admin/me') return { username: 'alice' };
+    if (path.endsWith('/' + id)) throw new TypeError('response lost');
+    return response(stale);
+  }, post: async () => { posts++; return { created: false, action: historical }; } });
+  try {
+    // A locally known v3 is also outdated once the replay establishes that v4 exists.
+    c.state.items = [{ ...draft(), version: 3, current_version: 3 }];
+    assert.equal(await c.revise(stale, { prompt: 'blue' }), false);
+    assert.equal(c.state.items[0].status, 'superseded');
+    assert.equal(c.state.items[0].current_version, 4);
+    await c.refresh();
+    assert.equal(c.state.items[0].status, 'superseded');
+    assert.equal(c.state.items[0].current_version, 4);
+    assert.equal(posts, 1);
+  } finally { c.close(); }
+});
+
 test('account switch prevents POST and clears previously loaded proposal data', async () => {
   let posts = 0;
   const c = await ready({ get: async (path) => path === '/admin/me' ? { username: 'bob' } : response(), post: async () => { posts++; } });

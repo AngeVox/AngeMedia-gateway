@@ -1,10 +1,10 @@
 """Agnes image adapter."""
 from __future__ import annotations
 
-from collections.abc import Iterable
 from typing import Any
 
 from ...media import openai_image_response
+from ...reference_images import collect_image_reference_values
 from ...schemas import ImageRequest
 from ..base import RouteTarget
 from ..errors import BackendUnavailable, ProviderProtocolError
@@ -19,16 +19,8 @@ AGNES_RATIO_MODELS = frozenset({"agnes-image-2.1-flash", "agnes-image-2.5-flash"
 
 
 def _reference_images(req: ImageRequest) -> list[str]:
-    values: list[Any] = []
-    if req.image:
-        values.append(req.image)
-    images = getattr(req, "images", None)
-    if isinstance(images, Iterable) and not isinstance(images, (str, bytes, dict)):
-        values.extend(images)
     references: list[str] = []
-    for value in values:
-        if not isinstance(value, str) or not value.strip():
-            continue
+    for value in collect_image_reference_values(req):
         try:
             decision = prepare_builtin_reference("agnes_image", value)
         except ValueError as error:

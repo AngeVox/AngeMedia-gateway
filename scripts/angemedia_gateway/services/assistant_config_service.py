@@ -32,13 +32,18 @@ class AssistantRuntimeConfig:
     key_source: str
 
 
+def configured_assistant_model() -> str:
+    """Return only the configured model alias; not an upstream identity proof."""
+    return str(get_config("ANGE_LLM_MODEL", os.getenv("ANGE_LLM_MODEL", "")) or "").strip()
+
+
 def assistant_config_summary() -> dict[str, Any]:
     api_key = get_config("ANGE_LLM_API_KEY", os.getenv("ANGE_LLM_API_KEY", "")).strip()
     return {
         "enabled": assistant_enabled(),
         "allow_paid": assistant_allow_paid(),
         "allow_agnes": assistant_allow_agnes(),
-        "llm_model": get_config("ANGE_LLM_MODEL", os.getenv("ANGE_LLM_MODEL", "")),
+        "llm_model": configured_assistant_model(),
         "llm_base_url": get_config("ANGE_LLM_BASE_URL", os.getenv("ANGE_LLM_BASE_URL", "")),
         "configured": bool(api_key),
     }
@@ -60,7 +65,7 @@ def resolve_assistant_runtime(payload: dict[str, Any] | None = None) -> Assistan
         key_source = "saved" if api_key else "none"
 
     base_url_value = payload["base_url"] if "base_url" in payload else get_config("ANGE_LLM_BASE_URL", os.getenv("ANGE_LLM_BASE_URL", ""))
-    model_value = payload["model"] if "model" in payload else get_config("ANGE_LLM_MODEL", os.getenv("ANGE_LLM_MODEL", ""))
+    model_value = payload["model"] if "model" in payload else configured_assistant_model()
     return AssistantRuntimeConfig(
         base_url=str(base_url_value or "").strip().rstrip("/"),
         api_key=api_key,

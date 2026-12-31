@@ -15,7 +15,7 @@
 - Agnes Video 2.5 和 2.5 Flash 支持 `text`、`keyframe`、`reference` 和 4–12 秒。标准版支持 720P、1080P、1K、2K，Flash 支持 720P。
 - 网关优先使用 `/agnesapi?video_id=...` 查询视频，2.5 系列会附加所选型号作为 `model_name`。
 - `video_id` 作为 opaque external ID 持久化；只有真正的 URL path 兼容接口继续使用 strict path-safe `task_id` 校验。
-- 完成视频优先读取 `metadata.url`，再进入安全本地化和 Assets。
+- 2.5 系列从顶层 `url` 读取视频，旧版兼容响应也可使用 `metadata.url`。未获得可用链接时仍等待结果；拿到链接后进行安全下载并保存到作品库。
 
 ## 安全边界
 

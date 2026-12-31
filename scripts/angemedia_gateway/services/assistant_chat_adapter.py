@@ -49,6 +49,9 @@ async def admit_chat(service, access, payload):
 def chat_reply(run):
     message = {'id': run['assistant_message_id'], 'session_id': run['session_id'],
                'role': 'assistant', 'content': run['answer'] or ''}
+    receipt = run.get('output', {}).get('business_observation')
+    if receipt is not None:
+        message['business_observation'] = receipt
     return {'session_id': run['session_id'], 'answer': run['answer'] or '', 'status': run['status'],
             'message': message, 'run': run, 'timeline': [], 'messages': [message]}
 

@@ -33,6 +33,8 @@ class VideoReferenceQueueTest(ReferenceQueueFixture, unittest.TestCase):
                 sent = request.call_args_list[0].kwargs['json']
                 self.assertEqual((sent['first_frame'], sent['last_frame']), (PUBLIC, PUBLIC))
                 self.assertEqual(request.call_args_list[1].kwargs['params']['model_name'], model)
+                self.assertEqual(request.call_args_list[1].kwargs['params']['video_id'], model+'-task')
+                self.assertEqual(request.call_args_list[2].kwargs['params']['video_id'], model+'-task')
                 self.assertEqual(len(list_assets(job_id=job['id'])), 1)
                 self.assertIsNotNone(get_video_job_origin(job['id'])['external_task_digest'])
                 self.assertEqual(runtime.handle(first)['status'], 'duplicate')

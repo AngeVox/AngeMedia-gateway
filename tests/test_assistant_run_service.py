@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import threading
 import unittest
+from contextlib import closing
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -171,6 +173,77 @@ class RunServiceTest(RunFixture, unittest.IsolatedAsyncioTestCase):
                 await self.submit(service)
             self.assertEqual((await service.inspect(run_id, access=self.access["alice"]))["run"]["status"], "queued")
             self.assertEqual((await service.cancel(run_id, access=self.access["alice"]))["run"]["status"], "canceled")
+
+    async def test_real_writer_outlasts_busy_timeout_then_old_and_new_runs_execute_once(self):
+        calls = []
+        async def runner(context):
+            calls.append(context.lease.run_id)
+            return RunResult(answer="完成")
+        existing = self.repo.admit(self.session, uuid4().hex, {"message": "queued before lock"},
+                                   access=self.access["alice"]).run["id"]
+        # Observe a real failed transaction, not a sleep that assumes the scanner started.
+        busy = threading.Event()
+        original = AssistantRunRepository.expire_due
+        def observe_scan(repo, *args, **kwargs):
+            try:
+                return original(repo, *args, **kwargs)
+            except sqlite3.OperationalError as exc:
+                if (exc.sqlite_errorcode & 0xff) == sqlite3.SQLITE_BUSY:
+                    busy.set()
+                raise
+        with patch.object(AssistantRunRepository, "expire_due", observe_scan):
+            with closing(sqlite3.connect(self.repo.db_path)) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                service = await self.service(runner)
+                self.assertTrue(await asyncio.to_thread(busy.wait, 10))
+                writer.rollback()
+            await self.wait_status(service, existing, "succeeded")
+            self.assertTrue((await service.availability())["can_submit"])
+            second = (await self.submit(service))["run"]["id"]
+            await self.wait_status(service, second, "succeeded")
+            self.assertEqual(calls, [existing, second])
+
+    async def test_temporary_writer_during_heartbeat_or_completion_does_not_replay_engine(self):
+        from angemedia_gateway.db import connection
+        original_connect = connection.db_connect
+        def short_wait(**kwargs):
+            conn = original_connect(**kwargs)
+            conn.execute("PRAGMA busy_timeout=100")  # shorten lock contention, not the run or lease limit
+            return conn
+        with patch.object(connection, "db_connect", short_wait):
+            for operation in ("renew", "finish"):
+                with self.subTest(operation=operation):
+                    entered, release = asyncio.Event(), asyncio.Event()
+                    busy, calls = threading.Event(), []
+                    async def runner(context):
+                        calls.append(context.lease.run_id)
+                        await context.reserve_call("model")
+                        entered.set()
+                        await release.wait()
+                        return RunResult(answer="一次交付")
+                    service = await self.service(runner)
+                    repository_call = getattr(service.repository, operation)
+                    def observe_contention(*args, **kwargs):
+                        try:
+                            return repository_call(*args, **kwargs)
+                        except sqlite3.OperationalError as exc:
+                            if (exc.sqlite_errorcode & 0xff) == sqlite3.SQLITE_BUSY:
+                                busy.set()
+                            raise
+                    with patch.object(service.repository, operation, observe_contention):
+                        run_id = (await self.submit(service))["run"]["id"]
+                        await asyncio.wait_for(entered.wait(), 3)
+                        with closing(sqlite3.connect(self.repo.db_path)) as writer:
+                            writer.execute("BEGIN IMMEDIATE")
+                            if operation == "finish":
+                                release.set()
+                            self.assertTrue(await asyncio.to_thread(busy.wait, 3))
+                            writer.rollback()
+                        release.set()
+                        result = (await self.wait_status(service, run_id, "succeeded"))["run"]
+                    self.assertEqual(calls, [run_id])
+                    self.assertEqual((result["model_calls"], result["answer"]), (1, "一次交付"))
+                    await service.aclose()
 
     async def test_disabled_service_is_explicit_and_never_enqueues_new_work(self):
         service = await self.service()

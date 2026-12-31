@@ -17,6 +17,8 @@ from angemedia_gateway.state import init_db
 class _JobsSchemaTestBase(unittest.TestCase):
     """共享 setUp/tearDown：独立临时目录 + 临时 DB。"""
 
+    initialize_db = True
+
     def setUp(self) -> None:
         self._tmp_dir = tempfile.mkdtemp(prefix="jobs-schema-test-")
         self.db_path = Path(self._tmp_dir) / "test.db"
@@ -24,7 +26,8 @@ class _JobsSchemaTestBase(unittest.TestCase):
         self._orig_db = C.DB_FILE
         self._config_mod = C
         C.DB_FILE = self.db_path
-        init_db()
+        if self.initialize_db:
+            init_db()
 
     def tearDown(self) -> None:
         self._config_mod.DB_FILE = self._orig_db
@@ -67,7 +70,7 @@ class JobsTableStructureTest(_JobsSchemaTestBase):
                 "stage", "payload_schema_version", "priority", "scheduled_at",
                 "next_retry_at", "attempt_count", "max_attempts", "claim_token",
                 "claim_expires_at", "worker_kind", "provider_status",
-                "cancel_requested_at", "version", "dedupe_scope",
+                "cancel_requested_at", "version", "dedupe_scope", "catalog_digest",
             }
             self.assertEqual(cols, expected)
             scope = conn.execute('PRAGMA table_info(jobs)').fetchall()
@@ -159,11 +162,21 @@ class JobsInitDbIdempotentTest(_JobsSchemaTestBase):
         finally:
             conn.close()
 
+
+class JobsLegacyMigrationTest(_JobsSchemaTestBase):
+    """从真实旧版表结构启动，不破坏已完成迁移的当前数据库。"""
+
+    initialize_db = False
+
     def test_legacy_jobs_table_gets_request_hash_columns(self) -> None:
         """已有 DB 的 legacy jobs 表可补齐 request_hash 字段与索引。"""
         conn = self._conn()
         try:
-            conn.execute("DROP TABLE jobs")
+            # This predates both request hashing and catalog pins. Do not create
+            # the current schema first and leave newer migration markers behind.
+            conn.execute("CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)")
+            conn.executemany("INSERT INTO schema_migrations VALUES(?, '2026-01-01T00:00:00')",
+                             [("baseline",), ("jobs_v1",)])
             conn.execute(
                 """
                 CREATE TABLE jobs (
@@ -186,6 +199,12 @@ class JobsInitDbIdempotentTest(_JobsSchemaTestBase):
                 )
                 """
             )
+            conn.execute(
+                "INSERT INTO jobs(id,kind,status,provider,model,prompt,created_at,updated_at) "
+                "VALUES('legacy-image','image','succeeded','mock','mock-model','old prompt',"
+                "'2026-01-01T00:00:00','2026-01-01T00:00:01')"
+            )
+            conn.commit()
         finally:
             conn.close()
 
@@ -201,6 +220,19 @@ class JobsInitDbIdempotentTest(_JobsSchemaTestBase):
                 "AND name='idx_jobs_kind_request_hash_created_at'"
             ).fetchone()
             self.assertIsNotNone(row)
+            self.assertIn("catalog_digest", cols)
+            row = conn.execute("SELECT * FROM jobs WHERE id='legacy-image'").fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual((row["kind"], row["status"], row["provider"], row["model"], row["prompt"]),
+                             ("image", "succeeded", "mock", "mock-model", "old prompt"))
+            self.assertEqual((row["created_at"], row["updated_at"]),
+                             ("2026-01-01T00:00:00", "2026-01-01T00:00:01"))
+            self.assertIsNone(row["request_hash"])
+            self.assertIsNone(row["request_hash_version"])
+            self.assertIsNone(row["catalog_digest"])
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM schema_migrations WHERE version='job_catalog_pins_v1'"
+            ).fetchone()[0], 1)
         finally:
             conn.close()
 

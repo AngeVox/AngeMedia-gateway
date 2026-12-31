@@ -1,8 +1,6 @@
-# Lock for the validated fnOS v0.2.15 runtime candidate, retaining the v0.2.13 baseline pins.
-# Keep requirements.txt as the broad maintenance input, but use this file for
-# reproducible installs and packaging.
-# 保留上述基线的已有版本，并扩展经隔离验收的原生Agent内核；最低Python 3.11。
-# 安装、CI、Docker及fnOS统一使用本文件；原生助手内核已接入应用生命周期和聊天入口。
+# Pinned Python dependencies for AngeMedia v0.2.16.
+# Install with pip install -r requirements.lock; Python 3.11+.
+# requirements.txt lists the supported dependency ranges.
 amqp==5.3.1
 annotated-doc==0.0.4
 annotated-types==0.7.0

@@ -1,5 +1,6 @@
 """Queued video admission and durable worker pipeline contracts."""
 from __future__ import annotations
+from video_fixture_support import MP4
 
 import json
 import os
@@ -51,7 +52,7 @@ class _FakeAssetImporter:
         self.error = error
         self.calls = 0
 
-    async def import_completed(self, task_id, poll_result):
+    async def import_completed(self, task_id, poll_result, *, storage_id):
         self.calls += 1
         if self.error:
             raise self.error
@@ -234,6 +235,63 @@ class VideoJobQueueTest(unittest.TestCase):
         self.assertEqual(replay["status"], "duplicate")
         self.assertEqual(executor.submit_calls, 1)
 
+    def test_real_sqlite_lock_before_worker_claim_preserves_same_celery_delivery(self) -> None:
+        from celery.exceptions import Reject
+        from contextlib import closing
+        from angemedia_gateway.repositories.job_attempts import list_job_attempts
+        from angemedia_gateway.repositories.jobs import get_job
+        from angemedia_gateway.services.video_execution import VideoSubmitResult, VideoPollResult
+        from angemedia_gateway.worker.tasks import execute_job_stage
+
+        admitted = self.submit()
+        executor = _FakeVideoExecutor(
+            submit=VideoSubmitResult("held-receipt", "queued", 1, "2026-06-21T10:00:00+00:00"),
+            polls=[VideoPollResult("held-receipt", "completed", "https://example.invalid/clip.mp4", 1)],
+        )
+        runtime = self.runtime(self.worker(executor))
+        # Accepted receipt already exists; only the subsequent delivery is blocked.
+        runtime.handle(self.message(admitted.dispatch).to_dict())
+        job_id = admitted.job["id"]
+        original = get_job(job_id)
+        message = self.message(self.next_dispatch(job_id)).to_dict()
+        with patch("angemedia_gateway.worker.tasks._get_runtime", return_value=runtime):
+            with closing(sqlite3.connect(self.config.DB_FILE, isolation_level=None)) as lock:
+                lock.execute("BEGIN IMMEDIATE")
+                try:
+                    # Keep real independent writer locked across SQLite's 5s
+                    # timeout. No production lock settings are weakened.
+                    with self.assertRaises(Reject) as rejected:
+                        execute_job_stage.run(message)
+                    self.assertTrue(rejected.exception.requeue)
+                    self.assertEqual(executor.poll_calls, 0)
+                    self.assertEqual(get_job(job_id), original)
+                    self.assertEqual(len(list_job_attempts(job_id)), 1)
+                finally:
+                    lock.execute("ROLLBACK")
+            result = execute_job_stage.run(message)
+            self.assertEqual(result["status"], "scheduled")
+            self.assertEqual(get_job(job_id)["stage"], "asset_import")
+            self.assertEqual(executor.submit_calls, 1)
+            self.assertEqual(executor.poll_calls, 1)
+            self.assertEqual(len(list_job_attempts(job_id)), 2)
+            self.assertEqual(execute_job_stage.run(message)["status"], "duplicate")
+            self.assertEqual(executor.submit_calls, 1)
+            self.assertEqual(executor.poll_calls, 1)
+
+    def test_post_claim_exception_is_not_reclassified_as_safe_broker_replay(self):
+        from angemedia_gateway.worker.tasks import execute_job_stage
+        admitted = self.submit()
+        executor = _FakeVideoExecutor(submit_error=RuntimeError("provider timeout"))
+        runtime = self.runtime(self.worker(executor))
+        # Simulate write failure after the provider has been called. Even an
+        # SQLite OperationalError here is not the typed pre-claim condition.
+        error = sqlite3.OperationalError("database is locked")
+        with patch("angemedia_gateway.worker.tasks._get_runtime", return_value=runtime), \
+                patch.object(runtime.registry.get("video_submit").__self__, "_fail", side_effect=error):
+            with self.assertRaises(sqlite3.OperationalError):
+                execute_job_stage.run(self.message(admitted.dispatch).to_dict())
+        self.assertEqual(executor.submit_calls, 1)
+
     def test_submit_replay_with_external_task_id_never_calls_provider(self) -> None:
         admitted = self.submit()
         with sqlite3.connect(str(self.config.DB_FILE)) as conn:
@@ -245,7 +303,10 @@ class VideoJobQueueTest(unittest.TestCase):
         result = self.runtime(self.worker(executor)).handle(
             self.message(admitted.dispatch).to_dict()
         )
-        self.assertEqual(result["status"], "scheduled")
+        from angemedia_gateway.repositories.jobs import get_job
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(get_job(admitted.job["id"])["error_code"], "video_submit_ambiguous")
+        self.assertEqual(executor.poll_calls, 0)
         self.assertEqual(executor.submit_calls, 0)
 
     def test_submit_replay_with_opaque_external_id_never_resubmits(self) -> None:
@@ -260,7 +321,10 @@ class VideoJobQueueTest(unittest.TestCase):
         result = self.runtime(self.worker(executor)).handle(
             self.message(admitted.dispatch).to_dict()
         )
-        self.assertEqual(result["status"], "scheduled")
+        from angemedia_gateway.repositories.jobs import get_job
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(get_job(admitted.job["id"])["error_code"], "video_submit_ambiguous")
+        self.assertEqual(executor.poll_calls, 0)
         self.assertEqual(executor.submit_calls, 0)
 
     def test_submit_dispatch_failure_persists_task_and_resumes_without_resubmit(self) -> None:
@@ -274,7 +338,7 @@ class VideoJobQueueTest(unittest.TestCase):
         ))
         runtime = self.runtime(self.worker(executor))
         with patch(
-            "angemedia_gateway.services.video_job_worker.create_job_dispatch",
+            "angemedia_gateway.services.video_stage_transition.create_job_dispatch",
             side_effect=sqlite3.OperationalError("outbox insert failed"),
         ), self.assertRaises(sqlite3.OperationalError):
             runtime.handle(self.message(admitted.dispatch).to_dict())
@@ -469,6 +533,47 @@ class VideoJobQueueTest(unittest.TestCase):
         self.assertNotIn(signed, persisted)
         self.assertNotIn("must-not-persist", persisted)
 
+    def test_missing_or_invalid_output_keeps_polling_the_same_task(self):
+        from angemedia_gateway.repositories.jobs import get_job
+        from angemedia_gateway.services.video_execution import VideoPollResult, VideoSubmitResult
+
+        task = "late-result"
+        executor = _FakeVideoExecutor(submit=VideoSubmitResult(task, "queued", 1, "2026-06-21T10:00:00+00:00"),
+            polls=[VideoPollResult(task, "completed", url) for url in (None, "invalid", "https://cdn.example/out.mp4")])
+        admitted, runtime, dispatch = self._submitted(executor)
+        for expected_stage in ("video_poll", "video_poll", "asset_import"):
+            self.assertEqual(runtime.handle(self.message(dispatch).to_dict())["status"], "scheduled")
+            job = get_job(admitted.job["id"])
+            self.assertEqual((job["status"], job["provider_status"], job["stage"], job["external_task_id"]),
+                             ("running", "completed", expected_stage, task))
+            dispatch = self.next_dispatch(job["id"])
+        self.assertEqual((executor.submit_calls, executor.poll_calls), (1, 3))
+
+    def test_import_recovers_existing_file_if_link_disappears_after_poll(self):
+        import hashlib
+        from angemedia_gateway.repositories.assets import list_assets
+        from angemedia_gateway.repositories.jobs import get_job
+        from angemedia_gateway.services.video_asset_import import VideoAssetImportService
+        from angemedia_gateway.services.video_execution import VideoPollResult, VideoSubmitResult
+
+        task = "existing-output"
+        worker = self.worker(_FakeVideoExecutor(
+            submit=VideoSubmitResult(task, "queued", 1, "2026-06-21T10:00:00+00:00"),
+            polls=[VideoPollResult(task, "completed", "https://cdn.example/out.mp4"), VideoPollResult(task, "completed")]),
+            VideoAssetImportService())
+        runtime, admitted = self.runtime(worker), self.submit()
+        self.assertEqual(runtime.handle(self.message(admitted.dispatch).to_dict())["status"], "scheduled")
+        from angemedia_gateway.media_filenames import stable_filename
+        from angemedia_gateway.services.video_output_owner import video_storage_id
+        key = video_storage_id(get_job(admitted.job["id"]), task)
+        (self.config.OUTPUT_DIR / stable_filename("video_agnes", "", ".mp4", key)).write_bytes(MP4)
+        for expected in ("scheduled", "succeeded"):
+            dispatch = self.next_dispatch(admitted.job["id"])
+            self.assertEqual(runtime.handle(self.message(dispatch).to_dict())["status"], expected)
+        self.assertEqual(get_job(admitted.job["id"])["status"], "succeeded")
+        self.assertEqual(len(list_assets(job_id=admitted.job["id"])), 1)
+        self.assertEqual(worker.executor.submit_calls, 1)
+
     def test_poll_failed_marks_job_failed_safely(self) -> None:
         from angemedia_gateway.repositories.jobs import get_job
         from angemedia_gateway.services.video_execution import VideoPollResult, VideoSubmitResult
@@ -515,7 +620,7 @@ class VideoJobQueueTest(unittest.TestCase):
         )
         admitted, runtime, poll_dispatch = self._submitted(executor)
         with patch(
-            "angemedia_gateway.services.video_job_worker.create_job_dispatch",
+            "angemedia_gateway.services.video_stage_transition.create_job_dispatch",
             side_effect=sqlite3.OperationalError("outbox unavailable"),
         ), self.assertRaises(sqlite3.OperationalError):
             runtime.handle(self.message(poll_dispatch).to_dict())
@@ -539,7 +644,7 @@ class VideoJobQueueTest(unittest.TestCase):
         from angemedia_gateway.services.video_execution import VideoPollResult, VideoSubmitResult
 
         local_file = self.config.OUTPUT_DIR / "queued-video.mp4"
-        local_file.write_bytes(b"video")
+        local_file.write_bytes(MP4)
         executor = _FakeVideoExecutor(
             submit=VideoSubmitResult("asset-task", "queued", 1, "2026-06-21T10:00:00+00:00"),
             polls=[
@@ -599,7 +704,7 @@ class VideoJobQueueTest(unittest.TestCase):
         from angemedia_gateway.services.video_execution import VideoPollResult, VideoSubmitResult
 
         local_file = self.config.OUTPUT_DIR / "atomic-video.mp4"
-        local_file.write_bytes(b"video")
+        local_file.write_bytes(MP4)
         executor = _FakeVideoExecutor(
             submit=VideoSubmitResult("atomic-task", "queued", 1, "2026-06-21T10:00:00+00:00"),
             polls=[
@@ -696,7 +801,7 @@ class VideoJobQueueTest(unittest.TestCase):
             "video_url": "http://testserver/generated/safe.mp4",
             "local_path": str(self.config.OUTPUT_DIR / "safe.mp4"), "localized": True,
         }
-        (self.config.OUTPUT_DIR / "safe.mp4").write_bytes(b"safe")
+        (self.config.OUTPUT_DIR / "safe.mp4").write_bytes(MP4)
         localize = AsyncMock(return_value=localized)
         service = VideoAssetImportService(
             localize_video_result_func=localize,
@@ -713,7 +818,7 @@ class VideoJobQueueTest(unittest.TestCase):
             "video_url": "http://testserver/generated/signed.mp4",
             "local_path": str(self.config.OUTPUT_DIR / "signed.mp4"), "localized": True,
         })
-        (self.config.OUTPUT_DIR / "signed.mp4").write_bytes(b"signed")
+        (self.config.OUTPUT_DIR / "signed.mp4").write_bytes(MP4)
         signed_service = VideoAssetImportService(
             localize_video_result_func=signed_localize,
             validate_public_url_func=lambda value: value,
@@ -730,7 +835,7 @@ class VideoJobQueueTest(unittest.TestCase):
             "video_url": "http://testserver/generated/trusted.mp4",
             "local_path": str(self.config.OUTPUT_DIR / "trusted.mp4"), "localized": True,
         })
-        (self.config.OUTPUT_DIR / "trusted.mp4").write_bytes(b"trusted")
+        (self.config.OUTPUT_DIR / "trusted.mp4").write_bytes(MP4)
         trusted_validator = Mock(side_effect=ValueError("reserved address"))
         trusted_service = VideoAssetImportService(
             localize_video_result_func=trusted_localize,

@@ -6,20 +6,28 @@ import asyncio
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
+from ..db.connection import db_transaction
+
+from ..presenters.assets import unavailable_video_work, no_video_delivery, project_image_delivery
 from ..runtime import require_admin_auth
+from .admin_access import AdminSessionAccess
+from .cleanup_access import preview_response, confirm_response, cancel_response
+from ..services.cleanup_scope import CleanupSelection, CleanupConfirmation, CleanupCancellation
 from ..security import redact_secret_text, validate_task_id
 from ..job_sanitizer import sanitize_error_text, sanitize_job_value
 from ..repositories.assets import list_assets
 from ..repositories.generations import get_generation_by_job_id
-from ..repositories.image_layers import layer_manifest, remove_layer_group
+from ..repositories.image_layers import layer_manifest, prime_layer_publication, remove_layer_group
 from ..repositories.job_attempts import list_job_attempts
 from ..repositories.job_dispatches import list_job_dispatches, requeue_orphaned_published_dispatches
 from ..repositories.job_events import list_job_events
-from ..repositories.jobs import cleanup_jobs, count_jobs, get_job, list_jobs
+from ..repositories.jobs import count_jobs, get_job, list_jobs
 from ..services.video_polling import stored_provider_status
+from ..services.sync_image_recovery import recover_interrupted_sync_images
+from ..services.job_control import JobControlError, cancel_before_start, cancellation_reason, validate_job_version
 from ..services.layer_image_admission import LAYER_PURPOSE, is_layer_image_job
 from ..services.layer_image_files import discard_layer_files
 
@@ -280,11 +288,48 @@ def _dispatch_summary(job_id: str) -> dict[str, Any]:
     }
 
 
-def _job_detail(job: dict[str, Any]) -> dict[str, Any]:
-    assets = [
-        safe for safe in (_safe_asset(item) for item in list_assets(job_id=str(job["id"]), limit=100, offset=0))
-        if safe is not None
-    ]
+def _job_detail(job: dict[str, Any], cancel_reason: str | None) -> dict[str, Any]:
+    assets = []
+    unavailable = False
+    missing_images = set()
+    rows = list_assets(job_id=str(job["id"]), limit=100, offset=0)
+    prime_layer_publication(rows)
+    for row in rows:
+        safe = _safe_asset(row)
+        if safe is not None and unavailable_video_work(safe):
+            unavailable = True
+        elif safe is not None:
+            original_url = safe["url_path"]
+            if project_image_delivery(safe, row):
+                missing_images.add(original_url)
+            assets.append(safe)
+
+    generation = _safe_generation(str(job["id"]))
+    output = _output_summary(job.get("output_json"))
+    if missing_images:
+        for field in ("url", "result_url", "asset_url"):
+            if output.get(field) in missing_images:
+                del output[field]
+        if generation and generation["result_url"] in missing_images:
+            generation["result_url"] = None
+            generation["delivery_status"] = "unavailable"
+    if job.get("kind") == "video":
+        owned_urls = {a["url_path"] for a in assets if a["source"] == "generated" and a["media_type"] == "video"}
+
+        def missing_local_work(url):
+            return bool(url and url.startswith("/generated/") and url not in owned_urls)
+
+        for field in ("url", "result_url", "asset_url"):
+            if missing_local_work(output.get(field)):
+                del output[field]
+                unavailable = True
+        if generation and missing_local_work(generation["result_url"]):
+            no_video_delivery(generation)
+            unavailable = True
+        if unavailable:
+            for field, value in (("asset_count", len(owned_urls)), ("has_asset", bool(owned_urls)), ("localized", bool(owned_urls))):
+                if field in output:
+                    output[field] = value
     return {
         "job_id": job.get("id"),
         "kind": job.get("kind"),
@@ -309,14 +354,14 @@ def _job_detail(job: dict[str, Any]) -> dict[str, Any]:
         "gateway_stage": sanitize_error_text(job.get("gateway_stage"), limit=128),
         "cancel_requested_at": job.get("cancel_requested_at"),
         "input_summary": _input_summary(job.get("input_json")),
-        "output_summary": _output_summary(job.get("output_json")),
+        "output_summary": output,
         "assets": assets,
-        "generation": _safe_generation(str(job["id"])),
+        "generation": generation,
         "events": [_safe_event(item) for item in list_job_events(str(job["id"]), limit=100)],
         "attempts": [_safe_attempt(item) for item in list_job_attempts(str(job["id"]))],
         "dispatch_summary": _dispatch_summary(str(job["id"])),
         "controls": {
-            "cancel": {"enabled": False, "reason": "cancel_not_enabled"},
+            "cancel": {"enabled": cancel_reason is None, "reason": cancel_reason, "job_version": job["version"]},
             "retry": {"enabled": False, "reason": "retry_not_enabled"},
         },
     }
@@ -339,6 +384,7 @@ async def list_jobs_endpoint(
 ) -> dict[str, Any]:
     """查询 job 列表。"""
     _validate_list_params(kind, status, provider, model, limit, offset, sort)
+    await asyncio.to_thread(recover_interrupted_sync_images)
     jobs = list_jobs(
         kind=kind, status=status, provider=provider, model=model,
         limit=limit, offset=offset, sort=sort,
@@ -377,38 +423,64 @@ def delete_layer_group(job_id: str) -> dict[str, Any]:
     return {"ok": True}
 
 
+def _job_detail_snapshot(job_id: str) -> dict[str, Any] | None:
+    recover_interrupted_sync_images()
+    with db_transaction() as conn:
+        job = get_job(job_id, conn=conn)
+        if job is None:
+            return None
+        reason = cancellation_reason(conn, job)
+    return _job_detail(job, reason)
+
+
 @router.get("/v1/jobs/{job_id}", dependencies=[Depends(require_admin_auth)])
 @router.get("/v1/admin/jobs/{job_id}", dependencies=[Depends(require_admin_auth)])
 async def get_job_endpoint(job_id: str) -> dict[str, Any]:
-    """查询单个 job 详情。"""
-    job = get_job(job_id)
-    if job is None:
+    detail = await asyncio.to_thread(_job_detail_snapshot, job_id)
+    if detail is None:
         raise HTTPException(status_code=404, detail="Job 不存在")
-    return {"data": _job_detail(job)}
+    return {"data": detail}
 
 
-@router.post("/v1/admin/jobs/cleanup", dependencies=[Depends(require_admin_auth)])
-async def cleanup_jobs_endpoint(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
-    """Clean terminal task records without deleting generated assets."""
-    if str(payload.get("confirm") or "").strip() != "CLEAN":
-        raise HTTPException(status_code=400, detail={"error": "confirm_required", "field": "confirm"})
-    raw_ids = payload.get("job_ids") or []
-    if raw_ids is not None and not isinstance(raw_ids, list):
-        raise HTTPException(status_code=400, detail={"error": "invalid_filter", "field": "job_ids"})
-    job_ids = [str(job_id).strip() for job_id in raw_ids if str(job_id).strip()]
-    for job_id in job_ids:
-        try:
-            validate_task_id(job_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail={"error": "invalid_filter", "field": "job_ids"}) from exc
-    statuses = payload.get("statuses") or ["succeeded", "failed", "canceled"]
-    if not isinstance(statuses, list) or any(status not in {"succeeded", "failed", "canceled"} for status in statuses):
-        raise HTTPException(status_code=400, detail={"error": "invalid_filter", "field": "statuses"})
-    limit = int(payload.get("limit") or 100)
-    if limit < 1 or limit > 500:
-        raise HTTPException(status_code=400, detail={"error": "invalid_filter", "field": "limit"})
-    result = cleanup_jobs(job_ids=job_ids, statuses=statuses, limit=limit)
-    return {"ok": True, "data": result}
+# Register the static cleanup cancellation before the dynamic job cancellation.
+@router.post("/v1/admin/jobs/cleanup/cancel")
+async def cancel_job_cleanup(payload: CleanupCancellation, access: AdminSessionAccess,
+                             request: Request, response: Response):
+    return await cancel_response(access, "jobs", payload, request, response)
+
+
+@router.post("/v1/admin/jobs/{job_id}/cancel", dependencies=[Depends(require_admin_auth)])
+def cancel_job_endpoint(job_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    try:
+        validate_task_id(job_id)
+    except ValueError:
+        raise HTTPException(404, detail={"code": "job_not_found"}) from None
+    version = payload.get("job_version")
+    try:
+        if set(payload) != {"job_version"}:
+            raise JobControlError("invalid_job_version")
+        validate_job_version(version)
+        with db_transaction(immediate=True) as conn:
+            job = get_job(job_id, conn=conn)
+            if job is None:
+                raise HTTPException(404, detail={"code": "job_not_found"})
+            changed, canceled = cancel_before_start(conn, job, version)
+    except JobControlError as exc:
+        status = 422 if exc.code == "invalid_job_version" else 409
+        raise HTTPException(status, detail={"code": exc.code}) from None
+    return {"data": _job_detail(canceled, "job_terminal"), "changed": changed}
+
+
+@router.post("/v1/admin/jobs/cleanup/preview")
+async def preview_job_cleanup(payload: CleanupSelection, access: AdminSessionAccess,
+                              request: Request, response: Response):
+    return await preview_response(access, "jobs", payload, request, response)
+
+
+@router.post("/v1/admin/jobs/cleanup")
+async def cleanup_jobs_endpoint(payload: CleanupConfirmation, access: AdminSessionAccess,
+                                request: Request, response: Response):
+    return await confirm_response(access, "jobs", payload, request, response)
 
 
 @router.post("/v1/admin/jobs/requeue-stale", dependencies=[Depends(require_admin_auth)])
@@ -433,27 +505,25 @@ async def requeue_stale_jobs_endpoint(payload: dict[str, Any] = Body(default_fac
 @router.get("/v1/admin/jobs/{job_id}/stream", dependencies=[Depends(require_admin_auth)])
 async def stream_job_endpoint(job_id: str) -> StreamingResponse:
     """Return a bounded SSE snapshot for Studio result tracking."""
-    job = get_job(job_id)
-    if job is None:
+    if await asyncio.to_thread(get_job, job_id) is None:
         raise HTTPException(status_code=404, detail="Job 不存在")
 
     async def events():
         previous_payload = ""
         succeeded_without_asset_ticks = 0
         for _ in range(120):
-            current = get_job(job_id)
-            if current is None:
+            detail = await asyncio.to_thread(_job_detail_snapshot, job_id)
+            if detail is None:
                 payload = json.dumps({"data": None}, ensure_ascii=False, separators=(",", ":"))
                 yield f"event: job\ndata: {payload}\n\n"
                 return
-            detail = _job_detail(current)
             payload = json.dumps({"data": detail}, ensure_ascii=False, separators=(",", ":"))
             if payload != previous_payload:
                 yield f"event: job\ndata: {payload}\n\n"
                 previous_payload = payload
-            if str(current.get("status") or "") in {"succeeded", "failed", "canceled"}:
+            if detail["status"] in {"succeeded", "failed", "canceled"}:
                 has_asset = bool(detail.get("assets")) or bool((detail.get("generation") or {}).get("result_url"))
-                if str(current.get("status") or "") == "succeeded" and not has_asset and succeeded_without_asset_ticks < 10:
+                if detail["status"] == "succeeded" and not has_asset and succeeded_without_asset_ticks < 10:
                     succeeded_without_asset_ticks += 1
                     await asyncio.sleep(2)
                     continue
