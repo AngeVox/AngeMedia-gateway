@@ -38,6 +38,36 @@ class CreativeFidelityTest(unittest.TestCase):
         self.assertTrue(self.plan(edit, original, candidate)["can_apply"])
         self.assertFalse(self.plan(edit, original, candidate + ' Subtitle “游园”.')["can_apply"])
 
+    def test_removal_with_whitespace_preserves_literal_roles_and_requires_valid_prefix(self):
+        original = 'Poster. Headline “北岸”. Subtitle “游园”.'
+        candidate = 'Poster. Headline “北岸”.'
+        # Spacing and punctuation may separate the action from the quotation.
+        for edit in ('请\t只去掉\u3000副标题\t“游园”，保留“北岸”。',
+                     'Remove\u00a0the subtitle “游园”; keep “北岸”.'):
+            with self.subTest(edit=edit):
+                self.assertTrue(self.plan(edit, original, candidate)["can_apply"])
+                self.assertFalse(self.plan(edit, original, candidate + ' Subtitle “游园”.')["can_apply"])
+
+        # A malformed or negated removal is not permission to retire quoted copy.
+        for edit in ('不要去掉副标题“游园”。', '去掉' + '\t' * 1500 + '保留“游园”。'):
+            with self.subTest(edit=edit[:40]):
+                result = self.plan(edit, original, candidate)
+                self.assertFalse(result["can_apply"])
+                self.assertEqual(result["prompt"]["model_prompt_en"], original)
+
+    def test_long_nonmatching_removal_suffix_and_clause_boundaries(self):
+        from angemedia_gateway.services.prompt_constraints import _is_remove_prefix
+        for prefix in ('去掉', 'Remove\n', '请只删除“旧标题”。\nRemove'):
+            with self.subTest(prefix=prefix):
+                long_space = '\t' * 32000
+                self.assertFalse(_is_remove_prefix(prefix + long_space + 'keep'))
+                self.assertTrue(_is_remove_prefix(prefix + long_space + 'title'))
+        # Newline doubles as a boundary; other Unicode whitespace is not one.
+        self.assertTrue(_is_remove_prefix('earlier unrelated text\n请\u3000去掉\t副标题'))
+        self.assertFalse(_is_remove_prefix('earlier unrelated text\u3000请去掉副标题'))
+        self.assertTrue(_is_remove_prefix('DO NOT\tDISPLAY\u00a0the caption', entire=True))
+        self.assertFalse(_is_remove_prefix('DO\tNOT DISPLAY the caption', entire=True))
+
     def test_local_draft_does_not_change_action_scope_or_add_generic_negative(self):
         for brief, media_type in (("Jump cuts between rooms", "video"),
                                   ("Print a paper watermark", "image"),

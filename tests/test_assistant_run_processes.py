@@ -44,40 +44,43 @@ class RunProcessesTest(RunFixture, unittest.TestCase):
     def context(self):
         return multiprocessing.get_context("spawn")
 
-    def stop(self, processes, output):
+    def stop(self, processes, *outputs):
         for process in processes:
             if process.is_alive():
                 process.terminate()
             process.join(5)
             self.assertFalse(process.is_alive())
             process.close()
-        output.close()
-        output.join_thread()
+        for output in outputs:
+            output.close()
+            output.join_thread()
 
     def test_forced_process_exit_is_recovered_by_a_new_application_service(self):
         run_id = self.repo.admit(self.session, uuid4().hex, {"message": "恢复"}).run["id"]
         context, processes = self.context(), []
-        output = context.Queue()
+        # 强制终止可能使首个进程的 Queue feeder 留住写锁，接管进程使用独立通知队列。
+        first_output = context.Queue()
+        second_output = context.Queue()
         try:
-            first = context.Process(target=_service_process, args=(str(self.repo.db_path), run_id, True, output))
+            first = context.Process(target=_service_process, args=(str(self.repo.db_path), run_id, True, first_output))
             first.start()
             processes.append(first)
-            self.assertEqual(output.get(timeout=10), ("executing", run_id))
+            self.assertEqual(first_output.get(timeout=10), ("executing", run_id))
             first.terminate()
             first.join(5)
             self.assertNotEqual(first.exitcode, 0)
-            second = context.Process(target=_service_process, args=(str(self.repo.db_path), run_id, False, output))
+            second = context.Process(target=_service_process, args=(str(self.repo.db_path), run_id, False, second_output))
             second.start()
             processes.append(second)
-            self.assertEqual(output.get(timeout=10), ("executing", run_id))
-            self.assertEqual(output.get(timeout=10), ("closed", 1))
+            self.assertEqual(second_output.get(timeout=10), ("executing", run_id))
+            self.assertEqual(second_output.get(timeout=10), ("closed", 1))
             second.join(5)
             self.assertEqual(second.exitcode, 0)
             run = self.repo.get(run_id)
             self.assertEqual((run["status"], run["model_calls"]), ("succeeded", 2))
             self.assertIn("resumed", [event["event_type"] for event in self.repo.events(run_id)])
         finally:
-            self.stop(processes, output)
+            self.stop(processes, first_output, second_output)
 
     def test_two_application_processes_execute_one_durable_run_once(self):
         run_id = self.repo.admit(self.session, uuid4().hex, {"message": "争抢"}).run["id"]

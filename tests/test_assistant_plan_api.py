@@ -24,6 +24,39 @@ from angemedia_gateway.server import app  # noqa: E402
 from angemedia_gateway.state import create_gateway_api_key, ensure_default_admin_user, init_db  # noqa: E402
 
 
+class ImageCanvasParsingTest(unittest.TestCase):
+    def test_ratio_keyword_spacing_and_orientation(self):
+        from angemedia_gateway.services.image_plan_size import _canvas
+        cases = [
+            ("比例 3:4", ("portrait", (3, 4))),
+            ("宽高比：\t16：9", ("landscape", (16, 9))),
+            ("画幅1:1", ("square", (1, 1))),
+            ("ASPECT RATIO\u3000：\t3:4", ("portrait", (3, 4))),
+            ("ratio\u00a0\t1:1", ("square", (1, 1))),
+            ("竖版 ratio: 16:9", ("ambiguous", None)),
+            ("比例 3:4，ratio 16:9", ("ambiguous", None)),
+            ("“比例：3:4”", (None, None)),
+            ("比例： ：3:4", (None, None)),
+            ("ratio 12:345", (None, None)),
+            ("3:4 poster", ("portrait", (3, 4))),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(_canvas(text), expected)
+
+    def test_long_whitespace_without_delimiter_and_valid_ratio(self):
+        from time import process_time
+        from angemedia_gateway.services.image_plan_size import _canvas
+
+        # A context prompt can be much longer than the 4000-character message.
+        # Leave a large margin for CI contention using CPU time, not wall time.
+        whitespace = "\t" * 16384
+        start = process_time()
+        self.assertEqual(_canvas("比例" + whitespace + "!"), (None, None))
+        self.assertLess(process_time() - start, 1.0)
+        self.assertEqual(_canvas("ratio" + whitespace + "： 16:9"), ("landscape", (16, 9)))
+
+
 class AssistantPlanApiTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp_dir = tempfile.mkdtemp(prefix="assistant-plan-api-")
@@ -71,6 +104,21 @@ class AssistantPlanApiTest(unittest.TestCase):
     def test_unauthenticated_assistant_plan_rejected(self) -> None:
         response = self.client.post("/v1/assistant/plan", json={"message": "帮我画一只猫"})
         self.assertEqual(response.status_code, 401)
+
+    def test_image_plan_preserves_explicit_canvas_ratio(self):
+        headers = self.gateway_headers()
+        with patch.dict(os.environ, {"ANGE_ASSISTANT_ENABLED": "false"}):
+            result = self.client.post("/v1/assistant/plan", headers=headers, json={
+                "message": "一张猫咪海报，比例\t\u3000： 3:4", "language": "zh", "media_type": "image",
+                "context": {"selected_model": "qwen"},
+            })
+        self.assertEqual(result.status_code, 200, result.text)
+        body = result.json()
+        self.assertEqual(body["route"]["model"], "qwen")
+        size = body["suggested_params"]["size"]
+        width, height = map(int, size.split("x"))
+        self.assertEqual(width * 4, height * 3)
+        self.assertEqual(self.table_count("jobs"), 0)
 
     def test_gateway_api_key_can_call_assistant_plan(self) -> None:
         response = self.client.post(

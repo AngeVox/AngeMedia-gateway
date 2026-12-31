@@ -28,11 +28,29 @@ EDIT_PREFIX = re.compile(
 EDIT_LINK = re.compile(r"^\s*(?:改成|改为|换成|换为|替换成|替换为|with|to)\s*$", re.I)
 # Explicit, local literal roles. Match action words near a quotation, never
 # infer from the model's output which user words it was allowed to retire.
-REMOVE_PREFIX = re.compile(r"(?:^|[，,；;。.!！?？\n])\s*(?:请\s*)?(?:只\s*)?"
+# Match a compact *comparison copy*, not the artwork or original draft.
+# Whitespace runs are compressed to one separator before matching; retain a
+# newline if present since it is also a clause boundary, and distinguish one
+# ordinary space for the literal phrase "do not". Every variable-length
+# whitespace run is consumed exactly once, so the suffix search has bounded
+# work at each possible boundary even on malformed long drafts.
+REMOVE_SPACES = re.compile(r"\s+")
+REMOVE_PREFIX = re.compile(r"(?:^|[，,；;。.!！?？\n])[ \t\n]?(?:请[ \t\n]?)?(?:只[ \t\n]?)?"
                            r"(?:去掉|删除|移除|取消|删掉|不再(?:显示|印|写|使用|保留)|不要(?:显示|印|写|保留)|"
-                           r"remove|delete|omit|(?:do not|don't)\s+(?:show|display|print|write|keep))\s*"
+                           r"remove|delete|omit|(?:do not|don't)[ \t\n](?:show|display|print|write|keep))[ \t\n]?"
                            r"(?:(?:海报)?(?:副?标题|文字|文案|标签|署名|名称|台词|引文)|"
-                           r"(?:the\s+)?(?:sub)?(?:title|caption|text|label|name|wording|imprint))?\s*$", re.I)
+                           r"(?:the[ \t\n])?(?:sub)?(?:title|caption|text|label|name|wording|imprint))?[ \t\n]?$", re.I)
+
+
+def _is_remove_prefix(text: str, *, entire: bool = False) -> bool:
+    def separator(match):
+        spaces = match.group()
+        return "\n" if "\n" in spaces else (" " if spaces == " " else "\t")
+
+    compact = REMOVE_SPACES.sub(separator, text)
+    return bool(REMOVE_PREFIX.fullmatch(compact) if entire else REMOVE_PREFIX.search(compact))
+
+
 # Bound the action label to artwork copy for English and Chinese.
 # A compound sentence may contain unrelated edits, so only pair adjacent quotes.
 EDIT_TAIL = re.compile(r"^\s*(?:[，,;；]\s*(?:其[他它](?:全部|都)?(?:保持)?不变|"
@@ -153,7 +171,7 @@ def _copy_roles(original: str, brief: str) -> tuple[set[str], set[str]]:
             used.update((i, i + 1))
     for i, mention in enumerate(mentions):
         copy = quoted_copy(mention.group())[0]
-        if i not in used and previous.count(copy) == 1 and REMOVE_PREFIX.search(brief[:mention.start()]):
+        if i not in used and previous.count(copy) == 1 and _is_remove_prefix(brief[:mention.start()]):
             # Avoid treating a question, negated removal or a compound modifier
             # between quotes as permission to remove artwork text.
             retired.add(copy)
@@ -216,7 +234,7 @@ class CreativeConstraints:
         required = self.required_copy
         observed = {quoted_copy(match.group())[0] for match in QUOTES.finditer(candidate)
                     if not (quoted_copy(match.group())[0] in self.retired_copy
-                            and REMOVE_PREFIX.search(candidate[:match.start()]))}
+                            and _is_remove_prefix(candidate[:match.start()]))}
         if (required or self.retired_copy) and required != observed:
             return False
         if self.retired_copy:
@@ -239,7 +257,7 @@ class CreativeConstraints:
         def copy_removal(clause):
             match = QUOTES.search(clause)
             return (match and quoted_copy(match.group())[0] in retired
-                    and REMOVE_PREFIX.fullmatch(clause[:match.start()])
+                    and _is_remove_prefix(clause[:match.start()], entire=True)
                     and not clause[match.end():].strip())
         return _exclusions(self.original) | frozenset(c for c in brief_exclusions if not copy_removal(c))
 

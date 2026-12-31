@@ -37,8 +37,10 @@ def _canvas(text):
     kinds = {key for key, found in (("portrait", portrait), ("landscape", landscape), ("square", square)) if found}
     # Explicit small-integer aspect ratios, not arbitrary times/numbers
     # in prose. Require a ratio keyword or a ratio followed by a canvas noun.
+    # Tie post-delimiter whitespace to the delimiter. Otherwise, without
+    # a delimiter, adjacent whitespace quantifiers repeatedly split one run.
     ratios = {tuple(map(int, pair)) for pair in re.findall(
-        r"(?:比例|画幅|宽高比|aspect ratio|ratio)\s*[:：]?\s*([1-9]\d?)[:：]([1-9]\d?)(?!\d)", outside, re.I)}
+        r"(?:比例|画幅|宽高比|aspect ratio|ratio)\s*(?:[:：]\s*)?([1-9]\d?)[:：]([1-9]\d?)(?!\d)", outside, re.I)}
     ratios.update(tuple(map(int, pair)) for pair in re.findall(
         r"(?<!\d)([1-9]\d?)[:：]([1-9]\d?)\s*(?:横版|竖版|海报|画幅|poster|banner|canvas|aspect ratio)", outside, re.I))
     if len(kinds) > 1 or len(ratios) > 1:
