@@ -68,17 +68,31 @@ class RepositoryContractTest(unittest.TestCase):
 
         self.assertLess(text.index("docker/setup-qemu-action@v3"), text.index("docker/setup-buildx-action@v3"))
         self.assertLess(text.index("docker/setup-buildx-action@v3"), text.index("docker/build-push-action@v6"))
-        self.assertNotIn("load: true", text)
 
         # The immutable release path publishes only a digest until both
         # architecture checks have completed. Manual publication stays on edge.
         workflow = yaml.safe_load(text)
         steps = workflow["jobs"]["docker"]["steps"]
-        build, = [step for step in steps if step.get("uses") == "docker/build-push-action@v6"]
+        build, = [step for step in steps if step.get("id") == "build"]
+        self.assertNotIn("load", build["with"])
+        self.assertIn("github.event_name != 'pull_request'", build["if"])
         self.assertEqual(build["with"]["platforms"], "linux/amd64,linux/arm64")
         self.assertEqual(build["with"]["push"], "${{ github.event_name != 'push' && env.PUBLISH_IMAGE == 'true' }}")
         self.assertEqual(build["with"]["tags"], "${{ github.event_name != 'push' && steps.meta.outputs.tags || '' }}")
         self.assertEqual(build["with"]["outputs"], "${{ github.event_name == 'push' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE_NAME) || '' }}")
+        pr_builds = [step for step in steps if step.get("uses") == "docker/build-push-action@v6" and step.get("id") != "build"]
+        self.assertEqual({step["with"]["platforms"] for step in pr_builds}, {"linux/amd64", "linux/arm64"})
+        self.assertEqual(len(pr_builds), 2)
+        for step in pr_builds:
+            self.assertEqual(step["if"], "github.event_name == 'pull_request'")
+            self.assertIs(step["with"]["load"], True)
+            self.assertIs(step["with"]["push"], False)
+            self.assertEqual(step["with"]["tags"], "local/angemedia-smoke:" + step["with"]["platforms"].split("/")[1])
+        smoke, = [step for step in steps if step.get("name") == "Smoke test both PR images"]
+        self.assertEqual(smoke["if"], "github.event_name == 'pull_request'")
+        self.assertIn("for arch in amd64 arm64", smoke["run"])
+        self.assertIn('image-index.sh smoke "local/angemedia-smoke:$arch"', smoke["run"])
+        self.assertTrue(all(steps.index(step) < steps.index(smoke) for step in pr_builds))
         metadata, = [step for step in steps if step.get("id") == "meta"]
         self.assertIn("type=raw,value=edge", metadata["with"]["tags"])
         self.assertNotIn("value=latest", metadata["with"]["tags"])
