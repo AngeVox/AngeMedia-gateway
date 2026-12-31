@@ -6,7 +6,7 @@
 
 ### 1. Cost-first
 
-默认优先使用免费或低成本链路，不要一上来就走付费模型。
+用户没有指定型号时，按已启用的候选渠道选型；切换到可能产生费用的渠道前，请用户确认。
 
 图片默认链：
 
@@ -19,11 +19,12 @@ kolors → qwen → flux → z-image → z-turbo
 视频现有型号：
 
 ```text
-agnes-video-v2.0
 agnes-video-2.5
+agnes-video-2.5-flash
+agnes-video-v2.0（兼容）
 ```
 
-`agnes-video-v2.0` 是当前代码中的新任务默认；当前服务状态仍需按账户实测核对，不能仅凭默认配置认定可用。`agnes-video-2.5` 需显式选择并具备对应模型权限。
+新建视频任务时，明确选择 `agnes-video-2.5` 或 `agnes-video-2.5-flash`，并确认账号权限及费用。未指定型号的旧调用沿用 v2.0；使用前核对当前账号是否仍可调用。
 
 ### 2. 适配度优先于机械默认
 
@@ -37,7 +38,7 @@ agnes-video-2.5
 - “用 openai-image / GPT Image 2.5”
 - “就用 qwen”
 
-那应优先尊重用户指定，除非模型明显不支持该任务。
+尊重用户指定的型号。如果不支持该任务，先解释能力或费用差异，等待用户选择；不自动更换为另一型号。
 
 ---
 
@@ -52,7 +53,7 @@ agnes-video-2.5
 | 3. 文字能力 | 是否要在图片里稳定渲染中文/标题/海报文案 |
 | 4. 编辑能力 | 纯文生，还是图生图、重绘、多图参考 |
 | 5. 运动能力 | 是否需要视频、关键帧、首尾帧过渡 |
-| 6. 成本/可用性 | 能否先走默认免费链，是否需要显式付费 |
+| 6. 成本/可用性 | 能否先走默认候选渠道，是否需要显式付费 |
 | 7. 输出约束 | 分辨率、比例、时长、帧数、是否返回 b64 |
 
 ---
@@ -63,7 +64,7 @@ agnes-video-2.5
 
 图片请求的`model`接受目录内部ID（如`agnes-2-5`）、公开别名（如`agnes-2.5`）和目录中已登记的上游ID（如`Qwen/Qwen-Image-2512`）。这些标识都从同一份catalog解析。
 
-目录外型号必须明确指定渠道，例如`modelscope::ExampleOrg/NewImageModel`或`siliconflow::ExampleOrg/NewImageModel`。这只是向指定渠道透传型号，不代表网关已验证该型号的能力、价格或账户权限；渠道运行开关仍生效。已知型号与显式渠道不匹配、视频型号用于图片、未知的无渠道标识都会返回400，不会静默落到ModelScope。
+目录外型号必须明确指定渠道，例如`modelscope::ExampleOrg/NewImageModel`或`siliconflow::ExampleOrg/NewImageModel`。网关把该型号发送给所选渠道；能力、价格和权限请在服务商后台核对。渠道运行开关仍生效。已知型号与显式渠道不匹配、视频型号用于图片、未知的无渠道标识都会返回400，不会静默落到ModelScope。
 
 自定义渠道继续使用`model=custom:<渠道ID>`及可选的`provider_model`覆盖，不使用上述内置渠道范围。
 
@@ -161,7 +162,7 @@ agnes-video-2.5
 - 要做 Agnes 风格对比测试
 - 要做 Agnes 单图或多图参考生成，并且当前流程明确允许 Agnes
 
-建议：
+选择方法：
 
 - 通用 Agnes 文生图/参考图：`agnes-2.5`
 - 只有兼容旧调用时再选 `agnes-2.1` / `agnes-2.0`
@@ -174,7 +175,7 @@ agnes-video-2.5
 
 - 用户明确接受付费
 - 用户明确指定 GPT 图像模型
-- 免费链连续失败且用户允许切付费
+- 已核实原请求未受理，且用户同意更换渠道和费用
 
 ---
 
@@ -188,20 +189,13 @@ agnes-video-2.5
 |---|---|---|
 | `text` | 只有文字，没有图 | `mode=text` + `prompt` |
 | `keyframe` | 有首帧和/或尾帧 | `first_frame` / `last_frame` + `mode=keyframe` |
-| `reference` | 1～8 张普通参考图 | `images[]` + `mode=reference` |
+| `reference` | 普通图片、音频或视频参考 | `mode=reference`；标准版最多 8 张图片，Flash 最多 5 张，可用音视频及数量见 [参考素材说明](SKILL_VIDEO_GENERATION.md#25-系列参考素材) |
 
 2.5 的参考图必须是公开可访问的 `http(s)` URL。受保护 `/uploads/*` / `/generated/*` 资产可通过已配置的参考图中继供2.5使用；未配置中继时应说明条件，不因本地素材就自动切换到可用性待核实的旧型号。
 
-### 降级逻辑
+### 不兼容时如何处理
 
-1. **first_last_frame** 无法直接支持时：
-   - 先降级为 `first_frame`
-   - 保留结束帧内容写进 prompt
-2. **reference** 无法直接支持时：
-   - 只保留最关键 1 张图作为 `image`
-   - 其他参考内容改写进 prompt
-3. **没有图**：
-   - 自动走 `t2v`
+保留用户选择的型号及全部参考素材。如果不支持尾帧、多参考图、音频或视频，先告诉用户限制，让用户决定是否切换型号或调整输入。不要自动舍弃素材或降级成纯文本。
 
 ---
 
@@ -217,9 +211,9 @@ agnes-video-2.5
 | 图生图 / 参考图 | kolors | qwen-edit / openai-image（按需求显式选） |
 | Agnes 图片 | agnes-2.5 | agnes-2.1 / agnes-2.0 兼容 |
 | 付费高质量图片/编辑 | openai-image | openai-flare（生成/编辑；实际权限独立验证） |
-| 文生视频 | agnes-video-v2.0 | agnes-video-2.5（显式、需权限） |
-| 参考图视频 | agnes-video-v2.0（本地受保护资产） | agnes-video-2.5 + reference（公网 URL、需权限） |
-| 首尾帧视频 | agnes-video-v2.0 + keyframes | agnes-video-2.5 + keyframe（公网 URL、需权限） |
+| 文生视频 | agnes-video-2.5-flash（720P）或 agnes-video-2.5 | v2.0 仅兼容旧调用，先确认权限 |
+| 参考图视频 | agnes-video-2.5 或 2.5 Flash + reference | 本地资产需图片 Relay，账号权限另行核对 |
+| 首尾帧视频 | agnes-video-2.5 或 2.5 Flash + keyframe | 本地资产需图片 Relay，账号权限另行核对 |
 
 ---
 

@@ -1,17 +1,58 @@
 import test from 'node:test';
+import { rejectedReplyDisclosures } from '../app/www/assets/studio/components/assistant-message-content.js';
 import assert from 'node:assert/strict';
-import { setLanguage } from '../app/www/assets/studio/i18n.js';
+import { setLanguage, t } from '../app/www/assets/studio/i18n.js';
 import { mediaProgressKey, mediaProgress, isActionAsset } from '../app/www/assets/studio/lib/assistant-media-presentation.js';
 import { runEventText, runSummary, runText } from '../app/www/assets/studio/lib/assistant-run-copy.js';
-import { actionPolicyText, actionText, actionValue, actionVersion } from '../app/www/assets/studio/lib/assistant-action-copy.js';
+import { actionPolicyText, actionText, actionValue, actionVersion, artworkLinkLabel } from '../app/www/assets/studio/lib/assistant-action-copy.js';
 import { displayJobStage, displayJobEventType, displayJobProvider, displayJobErrorHint, showJobErrorMessage } from '../app/www/assets/studio/lib/job-display.js';
 import '../app/www/assets/studio/components/assistant-progress.js';
+import { safeSearchSourceUrl } from '../app/www/assets/studio/components/assistant-search.js';
+import { businessObservationKey, businessObservationText } from '../app/www/assets/studio/lib/assistant-business-observation.js';
 import '../app/www/assets/studio/components/assistant-action-card.js';
 
 const preferences = new Map();
 globalThis.localStorage = { getItem: key => preferences.get(key), setItem: (key, value) => preferences.set(key, value) };
 const job = { id: 'a'.repeat(32), kind: 'video', status: 'running', stage: 'video_poll', external_task_present: true };
 const asset = { job_id: job.id, url_path: '/generated/video.mp4' };
+
+test('assistant business observations use server receipts, not prose, and never claim old unknown evidence is zero', () => {
+  for (const language of ['zh-CN', 'en-US']) {
+    setLanguage(language);
+    const scope = { version: 1, answer_is_receipt: false, scope: 'read_or_propose',
+      cleanup: 'not_available', media_execution: 'human_confirmation_required' };
+    const none = businessObservationText({ ...scope, proposal_revision_count: 0 });
+    const one = businessObservationText({ ...scope, proposal_revision_count: 1, proposal_revisions: [{ action_id: 'a'.repeat(32), version: 3 }] });
+    const legacy = businessObservationText({ version: 0, answer_is_receipt: false, proposal_revision_count: null });
+    assert.match(none, /无提案修订|No proposal/);
+    const rejected = { ...scope, proposal_revision_count: 0, proposal_write_outcome: 'rejected_without_commit' };
+    assert.match(businessObservationText(rejected), /未能创建或修改草案|No draft was created or changed/);
+    // The UI labels original prose as unverified only for this receipt key. Other errors,
+    // mixed commits, ordinary turns and pre-upgrade/incomplete history retain it.
+    assert.equal(businessObservationKey(rejected), 'assistantChat.businessRejected');
+    for (const observation of [
+      { ...rejected, proposal_write_outcome: undefined },
+      { ...rejected, proposal_write_outcome: 'tool_error' },
+      { ...rejected, proposal_revision_count: 1 },
+      { ...rejected, proposal_revision_count: null },
+      { ...rejected, receipts_complete: false },
+      { ...rejected, version: 0 },
+      { ...rejected, scope: 'search_only' },
+      { ...rejected, answer_is_receipt: true },
+      undefined,
+    ]) assert.notEqual(businessObservationKey(observation), 'assistantChat.businessRejected');
+    assert.match(t('assistantChat.originalReply'), /不代表执行结果|not an execution result/);
+    assert.equal(businessObservationText({ ...rejected, receipts_complete: false }), none);
+    assert.equal(businessObservationText({ ...rejected, proposal_revision_count: 1 }), one);
+    assert.match(one, /1/); assert.doesNotMatch(one, /aaaa|version|生成成功|generated successfully/);
+    assert.match(legacy, /未完整核验|not fully verified/);
+    assert.equal(businessObservationText({ ...scope, proposal_revision_count: null }), legacy);
+    assert.equal(businessObservationText({ ...scope, scope: 'search_only', proposal_revision_count: 0 }), '');
+    assert.equal(businessObservationText({ ...scope, answer_is_receipt: true, proposal_revision_count: 0 }), '');
+    assert.equal(businessObservationText({ ...scope, proposal_revision_count: -1 }), legacy);
+    assert.equal(businessObservationText(undefined), '');
+  }
+});
 
 test('a completed assistant reply never implies media generation finished', () => {
   setLanguage('zh-CN');
@@ -103,6 +144,20 @@ test('English uses the same safety distinctions and preserves exact creative val
   assert.equal(actionValue('model', 'agnes-video-v2.5'), 'agnes-video-v2.5');
   assert.equal(actionValue('response_format', 'url'), 'Work link');
 });
+test('artwork links have short visible labels and distinguish works for screen readers', () => {
+  for (const [language, view] of [['zh-CN', '查看作品'], ['en-US', 'View work']]) {
+    setLanguage(language);
+    assert.deepEqual(artworkLinkLabel(0, 1, null), { label: view, accessibleName: view });
+    assert.deepEqual(artworkLinkLabel(1, 2, 'Rainy   forest'), {
+      label: view + ' 2', accessibleName: view + ' 2 · Rainy forest',
+    });
+    assert.match(artworkLinkLabel(0, 1, 'A'.repeat(300)).accessibleName, /A{47}…$/);
+    const error = actionText('invalid_builtin_image_use_model_only');
+    assert.notEqual(error, actionText('generic_error'));
+    assert.match(error, /已选模型|selected model/);
+  }
+});
+
 test('confirmation copy translates the revision and falls back for unknown policy and error codes', () => {
   for (const [language, confirm, submitted, version, yes] of [
     ['zh-CN', '确认并提交', '已确认并提交', '第 3 版', '是'],
@@ -127,4 +182,77 @@ test('shared job stage and event labels remove worker and polling jargon', () =>
   assert.equal(displayJobProvider('agnes_video'), 'Agnes 视频');
   assert.equal(displayJobProvider('custom:real-channel-id'), 'custom:real-channel-id');
   for (const event of ['dispatch_published', 'worker_attempt_started', 'worker_attempt_succeeded']) assert.doesNotMatch(displayJobEventType(event), /Worker|worker_/);
+});
+
+
+test('only plain public HTTP(S) links can become search citations', () => {
+  assert.equal(safeSearchSourceUrl('https://example.org/docs'), 'https://example.org/docs');
+  for (const value of ['javascript:alert(1)', 'file:///etc/passwd', '/generated/a.png',
+    'https://user:password@example.org', 'https://example.org/?token=secret', 'https://example.org/#fragment',
+    'http://localhost:8080', 'http://192.168.1.2', 'http://[::1]', 'http://nas.local',
+    'http://2130706433', 'https://a.example.org/with space', null]) {
+    assert.equal(safeSearchSourceUrl(value), null, String(value));
+  }
+});
+
+test('web search progress uses translated prose without claiming source pages were verified', () => {
+  for (const language of ['zh-CN','en-US']) {
+    setLanguage(language);
+    const text = runEventText({ event_type: 'tool_finished', payload: { name: 'web_search', status: 'success' } });
+    assert.doesNotMatch(text, /assistant\.run\.|核实|verified/i);
+  }
+});
+
+test('rejected proposal shows labelled, inert model prose; disclosure choices stay scoped', tctx => {
+  const node = () => ({ open: false, children: [], append(...xs) { this.children.push(...xs); },
+    appendChild(x) { this.append(x); }, get firstElementChild() { return this.children[0]; },
+    setAttribute() {}, focus() { document.activeElement = this; } });
+  const prior = globalThis.document;
+  globalThis.document = { createElement(tag) { return Object.assign(node(), { tag }); }, createTextNode: String };
+  tctx.after(() => { if (prior === undefined) delete globalThis.document; else globalThis.document = prior; });
+  const view = rejectedReplyDisclosures(), identity = ['user','one',false,'reply'];
+  assert.equal(view.render(identity, '  '), null);
+  const reply = view.render(identity, '**tip** /generated/unverified.png');
+  assert.equal(reply.open, true);
+  assert.match(reply.firstElementChild.children[0], /不代表执行结果|not an execution result/);
+  const body = reply.children[1];
+  assert.ok(body.children.includes('/generated/unverified.png'));
+  assert.deepEqual(body.children.filter(item => item.tag).map(item => item.tag), ['strong']);
+  reply.open = false; reply.firstElementChild.focus();
+  const focus = view.beforeRender(false);
+  const history = view.render(identity, 'later');
+  assert.equal(history.open, false);
+  view.restoreFocus(focus); assert.equal(document.activeElement, history.firstElementChild);
+  assert.equal(view.render(['user','two',false,'reply'], 'other').open, true);
+  view.beforeRender(true); assert.equal(view.render(identity, 'new scope').open, true);
+});
+
+test('terminal run prioritizes definite proposal rejection over finished answer without changing routine chat', () => {
+  const scope = { version: 1, answer_is_receipt: false, scope: 'read_or_propose',
+    cleanup: 'not_available', media_execution: 'human_confirmation_required' };
+  const none = { ...scope, proposal_revision_count: 0 };
+  const rejected = { ...none, proposal_write_outcome: 'rejected_without_commit' };
+  const mixed = { ...scope, proposal_revision_count: 1, proposal_write_outcome: 'rejected_after_commit' };
+  const state = (observation, status = 'succeeded') => ({run: {status, output: {business_observation: observation}}});
+  for (const lang of ['zh-CN', 'en-US']) {
+    setLanguage(lang);
+    assert.equal(runSummary(state(rejected)), businessObservationText(rejected));
+    assert.equal(runSummary(state(mixed)), businessObservationText(mixed));
+    assert.equal(businessObservationKey(mixed), 'assistantChat.businessRejectedAfterCommit');
+    for (const item of [{...mixed, proposal_revision_count: 0}, {...mixed, receipts_complete: false}, {...mixed, scope: 'search_only'}]) {
+      assert.notEqual(businessObservationKey(item), 'assistantChat.businessRejectedAfterCommit');
+    }
+    assert.equal(runSummary(state(none)), runText('succeeded'));
+    assert.equal(runSummary(state(rejected, 'running')), runText('running'));
+    assert.equal(runSummary({...state(rejected), disconnected: true}), runText('reconnecting'));
+    assert.equal(runSummary({...state(mixed), error: 'connection_error'}), runText('connection_error'));
+    assert.match(businessObservationText(mixed), /最后一次未能保存|last change was not saved/);
+    assert.match(t('assistantChat.businessNoProposalSummary'), /无新提案|No new or changed proposal/);
+    assert.match(businessObservationText({...mixed, proposal_write_outcome: undefined}), /实际参数|actual parameters/);
+    assert.match(actionText('costMayApply'), /可能收费|may incur a charge/);
+    assert.match(actionText('draftNotSubmitted'), /尚未提交|has not been submitted/);
+    assert.match(actionText('draftBlocked'), /暂不能提交|Cannot submit yet/);
+    assert.match(actionText('negativeNotSet'), /未设置|not set/);
+    assert.notEqual(actionText('invalid_image_operation_field'), actionText('generic_error'));
+  }
 });

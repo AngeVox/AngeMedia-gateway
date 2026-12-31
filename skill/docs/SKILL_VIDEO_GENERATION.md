@@ -33,7 +33,7 @@
 
 Agnes Video 2.5 上游最终需要自己抓取公开 `http(s)` 图片。安全公网 URL 会直接通过 Provider reference 校验；网关自有 `/uploads/*`、`/generated/*` 或安全 data URL 在配置 Reference Relay 后，会由 AngeMedia 发布成短时公网 URL再提交。Relay 未配置时，本地引用会 fail-fast，不会把受保护的本地地址直接暴露给上游。
 
-如果部署不希望配置 Relay，又需要使用 AngeMedia 本地受保护资产，可以显式选择兼容模型 `agnes-video-v2.0`，沿用网关直接物化路径。
+如果部署不希望配置 Relay，可说明所需条件。仅当账号仍支持旧模型且用户明确选择时，才使用 v2.0 的直接物化路径；不自动切换型号。
 
 ## 三、推荐请求
 
@@ -119,10 +119,10 @@ Agent 返回 `job_id` / `task_id` 后，让用户到 Web Studio Jobs / Assets �
 
 ## 七、本地化与失败处理
 
-完成后网关会安全下载 Provider 返回的远程视频并写入 Assets，成功时优先使用本地 `/generated/*` 地址。
+`completed` 是渠道的处理状态。打开原任务，查看视频链接或已保存的作品。队列任务会把视频保存到作品库；同步生成如果关闭自动下载，则直接返回有效的远程链接。渠道尚未给出可用链接时，该任务仍等待视频结果；有链接但未下载成功时，仍等待下载。请稍后刷新原任务，不要重新生成。
 
 - 提交时收到明确的 `video_queue_full` 且没有任务号，表示本次未受理。普通 503 且没有任务号时，先核对渠道任务和扣费记录。两种情况均不会自动重提。
-- reference/keyframe 无法交付：先检查公网 URL 是否通过安全校验；本地资产则检查 Reference Relay 是否已配置，或改用 v2.0 的直接物化路径。
+- reference/keyframe 无法交付：先检查公网 URL 是否通过安全校验；本地资产则检查 Reference Relay。不要为绕过这些限制自动更换为 v2.0。
 - 已拿到 `job_id`：不要自行做高频 Provider 轮询。
 
 

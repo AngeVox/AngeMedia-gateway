@@ -10,10 +10,8 @@ from typing import Any, Callable
 from .. import config as C
 from ..job_sanitizer import sanitized_json
 from ..job_sanitizer import sanitize_error_text
+from ..video_delivery import COMPLETED_PROVIDER_STATUSES, FAILED_PROVIDER_STATUSES, video_result_state
 from .video_execution import VideoPollResult
-
-COMPLETED_PROVIDER_STATUSES = frozenset({"completed", "succeeded", "success", "done"})
-FAILED_PROVIDER_STATUSES = frozenset({"failed", "error", "cancelled", "canceled"})
 
 
 def stored_provider_status(job: dict[str, Any]) -> str:
@@ -86,11 +84,7 @@ class VideoPipelinePolicy:
 
 
 def poll_decision(result: VideoPollResult) -> str:
-    if result.provider_status in COMPLETED_PROVIDER_STATUSES:
-        return "completed"
-    if result.provider_status in FAILED_PROVIDER_STATUSES:
-        return "failed"
-    return "pending"
+    return video_result_state(result.provider_status, result.video_url)
 
 
 def video_output_summary(

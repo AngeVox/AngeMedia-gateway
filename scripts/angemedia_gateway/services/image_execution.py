@@ -1,26 +1,30 @@
 """同步与队列流程共用的图片模型校验和执行。"""
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from ..assistant_async import settle_on_cancel
 from ..helpers import now_iso
+from ..job_time import job_elapsed_seconds
 from ..model_routes import InvalidModelSelector
-from ..job_sanitizer import sanitize_error_text
 from ..media_execution_scope import current_execution_scope, require_execution_target, MediaExecutionRejected
 from ..media import localize_image_result, maybe_to_b64
-from ..providers.catalog.validation import CatalogOperationValidationError, validate_image_operation_request
-from ..providers.catalog.loader import load_provider_catalog
+from ..providers.catalog.validation import CatalogFieldValidationError, CatalogOperationValidationError, validate_image_operation_request
+from ..providers.catalog.snapshot import get_catalog
 from ..providers.endpoint_policy import validate_provider_base_url
 from ..providers.runtime_config import resolve_live_provider_runtime_config
 from ..providers.custom import generate_custom_openai_image
 from ..providers.custom_capabilities import validate_custom_image_request
-from ..providers.errors import BackendUnavailable, ProviderError, RateLimited
+from ..providers.image.submission import observe_image_submission
+from .image_dispatch import ImageDispatchFailure, ImageProvidersFailed, rejection_diagnostic, submission_facts
+
 from ..repositories.settings import builtin_provider_enabled, get_custom_provider
-from ..routing import MODEL_ALIASES, resolve_chain
+from ..routing import image_aliases, resolve_chain
 from ..schemas import ImageRequest
 
 log = logging.getLogger("angemedia-gateway")
@@ -36,14 +40,30 @@ class InvalidImageRequest(RuntimeError):
     pass
 
 
+class BuiltinImageModelOverride(InvalidImageRequest):
+    """An upstream override was supplied outside a custom image route."""
+
+
+class InvalidImageOperationField(InvalidImageRequest):
+    """Public catalog diagnostic; its original message remains compatible with image APIs."""
+
+    def __init__(self, exc):
+        self.detail = exc.detail
+        super().__init__(str(exc))
+
+
+class ImagePlanChanged(InvalidImageRequest):
+    code = "invalid_image_request"
+    hint = "自定义渠道的模型配置已变更；本次未提交，请核对所选型号。"
+    diagnostic = {"error_category": "invalid_request", "gateway_stage": "validation",
+                  "retryable": False, "human_hint": hint}
+
+    def __init__(self):
+        super().__init__(self.hint)
+
+
 class NoImageProviderAvailable(RuntimeError):
     pass
-
-
-class ImageProvidersFailed(RuntimeError):
-    def __init__(self, errors: list[str]) -> None:
-        super().__init__("all image providers failed")
-        self.errors = errors
 
 
 @dataclass(frozen=True)
@@ -144,7 +164,7 @@ def build_image_execution_plan(
 ) -> ImageExecutionPlan:
     custom_route = bool(req.model and req.model.startswith("custom:"))
     if _provider_model_override(req) and not custom_route:
-        raise InvalidImageRequest("provider_model is only supported with custom image providers")
+        raise BuiltinImageModelOverride("provider_model is only supported with custom image providers")
     if custom_route:
         provider_id = str(req.model).split(":", 1)[1]
         provider = get_custom_provider_func(provider_id, include_secret=False)
@@ -175,8 +195,7 @@ def build_image_execution_plan(
         raise InvalidImageRequest(str(exc)) from exc
     if not chain:
         lowered = req.model.strip().lower() if req.model else ""
-        if lowered and lowered in MODEL_ALIASES:
-            alias = MODEL_ALIASES[lowered]
+        if lowered and (alias := image_aliases().get(lowered)) is not None:
             if not builtin_provider_enabled_func(alias.provider):
                 raise NoImageProviderAvailable("所选模型已停用")
         if not req.model:
@@ -190,10 +209,10 @@ def build_image_execution_plan(
             compatible = []
             parameter_compatible = False
             configured = {}
-            catalog = load_provider_catalog()
+            catalog = get_catalog()
             for target in chain:
                 try:
-                    validate_image_operation_request(req, [target])
+                    validate_image_operation_request(req, [target], catalog=catalog)
                 except CatalogOperationValidationError:
                     continue
                 parameter_compatible = True
@@ -211,6 +230,8 @@ def build_image_execution_plan(
             chain = compatible
         else:
             validate_image_operation_request(req, chain)
+    except CatalogFieldValidationError as exc:
+        raise InvalidImageOperationField(exc) from exc
     except CatalogOperationValidationError as exc:
         raise InvalidImageRequest(str(exc)) from exc
     return ImageExecutionPlan(
@@ -252,14 +273,14 @@ class ImageExecutionService:
 
     async def complete_builtin(self, req, backend, model, result, *, started_at, started=None):
         """生成响应与独立取回都复用同一份安全媒体交付。"""
-        started = time.perf_counter() if started is None else started
         if req.response_format == 'url':
             kwargs = {'force': True}
             if backend == 'agnes_image': kwargs['trusted_hosts'] = TRUSTED_AGNES_IMAGE_OUTPUT_HOSTS
             result = await self.localize_image_result_func(result, backend, model, **kwargs)
         else:
             result = await self.maybe_to_b64_func(result, req.response_format)
-        duration_ms = int((time.perf_counter() - started) * 1000)
+        elapsed = time.perf_counter() - started if started is not None else job_elapsed_seconds(started_at)
+        duration_ms = int(elapsed * 1000)
         result.update(provider=backend, model=model, request_model=req.model or '', duration_ms=duration_ms)
         return ImageExecutionResult(result=result, provider=backend, model=model, request_model=req.model or '',
             input_mode='default_chain' if not req.model else 'explicit_model', duration_ms=duration_ms, started_at=started_at)
@@ -270,23 +291,51 @@ class ImageExecutionService:
         provider_id = str(plan.custom_provider_id or "")
         require_execution_target('custom:' + provider_id, plan.model)
         scope = current_execution_scope()
-        provider = scope.custom_provider(provider_id) if scope is not None else self.get_custom_provider_func(provider_id, include_secret=True)
+        if scope is not None:
+            provider = scope.custom_provider(provider_id)
+        else:
+            provider = await settle_on_cancel(asyncio.to_thread(
+                self.get_custom_provider_func, provider_id, include_secret=True,
+            ))
         if provider is None:
             raise CustomProviderNotFound(f"custom image provider not found: {provider_id}")
         if not provider.get("enabled"):
             raise NoImageProviderAvailable("selected custom image provider is disabled")
-        model = _provider_model_override(req) or str(
-            provider.get("default_model") or plan.custom_default_model or f"custom:{provider_id}"
-        )
+        model = _provider_model_override(req) or str(provider.get("default_model") or "").strip()
+        if not model or model != plan.model:
+            # A configuration edit cannot silently change an already admitted model or its cost.
+            raise ImagePlanChanged()
+        # Bind the actual adapter payload, not just metadata. Leave the original
+        # user request intact for idempotency, history and any subsequent checks.
+        dispatch_request = req.model_copy(update={"provider_model": plan.model})
         started_at = now_iso()
         started = time.perf_counter()
-        result = await self.generate_custom_image_func(req, provider)
-        if req.response_format == "url":
-            result = await self.localize_image_result_func(
-                result, f"custom_{provider_id}", model, force=True
-            )
-        else:
-            result = await self.maybe_to_b64_func(result, req.response_format)
+        with observe_image_submission() as observation:
+            try:
+                result = await self.generate_custom_image_func(dispatch_request, provider)
+            except MediaExecutionRejected:
+                raise
+            except Exception as exc:
+                if observation.proves_rejection(exc):
+                    diagnostic = rejection_diagnostic(observation, exc)
+                    exc.image_diagnostic = diagnostic
+                    # Preserve the typed public error contract without reflecting provider text.
+                    exc.message = diagnostic['human_hint']
+                    exc.args = (exc.message,)
+                    raise
+                phase = 'accepted' if observation.state == 'accepted' else 'ambiguous'
+                raise ImageDispatchFailure(phase, provider=plan.provider, model=model, submission=submission_facts(observation, exc)) from exc
+        try:
+            if req.response_format == "url":
+                result = await self.localize_image_result_func(
+                    result, f"custom_{provider_id}", model, force=True
+                )
+            else:
+                result = await self.maybe_to_b64_func(result, req.response_format)
+        except MediaExecutionRejected:
+            raise
+        except Exception as exc:
+            raise ImageDispatchFailure('delivery', provider=plan.provider, model=model, submission=submission_facts(observation, exc)) from exc
         duration_ms = int((time.perf_counter() - started) * 1000)
         result.update({"provider": f"custom:{provider_id}", "model": model, "duration_ms": duration_ms})
         return ImageExecutionResult(
@@ -303,6 +352,7 @@ class ImageExecutionService:
         self, req: ImageRequest, plan: ImageExecutionPlan, *, submit=None
     ) -> ImageExecutionResult | ImageTaskSubmission:
         errors: list[str] = []
+        last_diagnostic = last_target = None
         for route_index, (backend, model) in enumerate(plan.routes):
             require_execution_target(backend, model)
             if not self.provider_enabled_func(backend):
@@ -316,29 +366,31 @@ class ImageExecutionService:
 
             started_at = now_iso()
             started = time.perf_counter()
-            committed = False
+            with observe_image_submission() as observation:
+                try:
+                    if backend == 'modelscope' and submit is not None:
+                        return await submit(provider, req, RouteTarget(backend, model), route_index)
+                    result = await provider.generate(req, RouteTarget(backend, model))
+                except MediaExecutionRejected:
+                    raise
+                except Exception as exc:
+                    if observation.proves_rejection(exc):
+                        last_diagnostic = rejection_diagnostic(observation, exc)
+                        last_target = (backend, model)
+                        # Do not persist adapter messages, URLs or unsanitized result bodies.
+                        errors.append(last_diagnostic['error_category'] + (' [REDACTED]' if observation.state == 'not_observed' else ''))
+                        log.warning("image provider rejected: provider=%s error_type=%s", backend, type(exc).__name__)
+                        continue
+                    phase = 'accepted' if observation.state == 'accepted' else 'ambiguous'
+                    raise ImageDispatchFailure(phase, provider=backend, model=model, submission=submission_facts(observation, exc)) from exc
+            # A returned generation result seals the fallback loop, regardless of provider.
             try:
-                if backend == 'modelscope' and submit is not None:
-                    return await submit(provider, req, RouteTarget(backend, model), route_index)
-                result = await provider.generate(req, RouteTarget(backend, model))
-                committed = backend == 'modelscope'
                 return await self.complete_builtin(req, backend, model, result, started_at=started_at, started=started)
             except MediaExecutionRejected:
                 raise
-            except (RateLimited, BackendUnavailable) as exc:
-                if committed or exc.request_committed:
-                    raise
-                errors.append(f"{backend}/{model}: {sanitize_error_text(str(exc))}")
-                log.warning("image provider unavailable: provider=%s error_type=%s", backend, type(exc).__name__)
             except Exception as exc:
-                if committed or (backend=='modelscope' and submit is not None):
-                    raise
-                errors.append(
-                    f"{backend}/{model}: unexpected {type(exc).__name__}: "
-                    f"{sanitize_error_text(str(exc))}"
-                )
-                log.warning("image provider failed: provider=%s error_type=%s", backend, type(exc).__name__)
-        raise ImageProvidersFailed(errors)
+                raise ImageDispatchFailure('delivery', provider=backend, model=model, submission=submission_facts(observation, exc)) from exc
+        raise ImageProvidersFailed(errors, last_diagnostic, last_target)
 
 
 def build_runtime_image_executor() -> ImageExecutionService:

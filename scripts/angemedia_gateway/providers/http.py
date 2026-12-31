@@ -73,11 +73,31 @@ async def request_with_provider_errors(
 ) -> httpx.Response:
     """Perform a request and map transport/status failures to safe errors."""
 
+    from .image.submission import image_submission_for_request
+    observation = image_submission_for_request(method, operation)
+    if observation is not None:
+        observation.begin()
     try:
         request_method = getattr(client, method.lower())
         response = await request_method(url, **kwargs)
     except Exception as exc:
-        raise normalize_httpx_error(exc, provider=provider, operation=operation) from exc
+        error = normalize_httpx_error(exc, provider=provider, operation=operation)
+        if observation is not None:
+            observation.transport_failure(exc)
+            if observation.state == 'unknown':
+                error.request_committed = True
+                error.retryable = False
+                error.error_category = 'ambiguous_submit'
+        raise error from exc
+    if observation is not None:
+        ok_statuses = tuple(ok_statuses)
+        observation.response(response, success=response.status_code in ok_statuses)
+        if observation.state == 'unknown':
+            error = normalize_http_status(response, provider=provider, operation=operation)
+            error.request_committed = True
+            error.retryable = False
+            error.error_category = 'ambiguous_submit'
+            raise error
     raise_for_provider_status(response, provider=provider, operation=operation, ok_statuses=ok_statuses)
     return response
 

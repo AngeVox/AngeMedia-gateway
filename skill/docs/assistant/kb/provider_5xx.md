@@ -1,7 +1,9 @@
-# Provider 5xx Runbook
+# 服务商 5xx、过载和队列满 / Provider 5xx and overload
 
-Provider 5xx 通常是上游临时故障、网关异常或服务过载。先确认渠道已配置且认证正常，再比较同一渠道不同模型或其他渠道是否同时失败。Job 中的 error_code、error_category、retryable 和 gateway_stage 比 Provider 原始 body 更适合作为排障依据。
+## 服务商返回 500、502、503 或 504 怎么处理？
 
-对于明确发生在查询/poll 阶段的 5xx，可以按现有有界重试策略继续查询；对于 submit 阶段出现连接中断或不明确的 5xx，需要警惕 Provider 可能已经接受任务，不能盲目重新 submit。
+5xx 可能是临时故障、网关异常或服务过载，先检查渠道连接和任务阶段。如果故障发生在查询阶段，可继续查询同一任务；提交阶段连接中断或返回不明确的 5xx 时，不能确定服务商是否已经受理。Agnes 视频提交明确提示队列已满且没有任务编号时，表示本次未受理；其他 503 需核对具体响应与任务记录再决定是否重试。
 
-持续 5xx 时应检查 Provider 官方状态和渠道连接；助手可读取任务和渠道诊断。Agnes 视频在提交阶段明确返回 `video_queue_full` 且没有任务号时，本次请求未受理。其他 503 需要结合任务号和渠道记录判断。
+## How should I handle provider 500, 502, 503 or 504?
+
+A 5xx can indicate a temporary provider error, gateway issue or overload. Check the channel and job stage. Continue polling an existing task when a query fails; ambiguous errors during submission do not prove it was rejected. An explicit Agnes video queue-full rejection without an identifier means the request was not accepted; other 503 responses need individual evidence before retrying.

@@ -7,7 +7,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from .assistant_sanitizer import has_tool_frame, runtime_payload, sanitize_assistant_text
 from .job_sanitizer import sanitize_job_value
-from .assistant_action_contract import PROPOSAL_TOOL_ERRORS
+from .assistant_action_contract import PROPOSAL_TOOL_ERRORS, safe_proposal_error_detail
 from .services.assistant_conversation import conversation_history
 
 
@@ -44,6 +44,19 @@ class EnginePayloadPolicy:
             raise EngineFailure("unsafe_tool_arguments")
         return safe
 
+    def model_messages(self, messages, history):
+        # Only this run's typed graph messages carry tool IDs, including after checkpoint resume.
+        seen = {call["id"] for item in history if isinstance(item, AIMessage) for call in item.tool_calls}
+        projected = []
+        for message in messages:
+            safe = self.model_message(message)
+            ids = {call["id"] for call in safe.tool_calls}
+            if not seen.isdisjoint(ids):
+                raise EngineFailure("invalid_tool_protocol")
+            seen.update(ids)
+            projected.append(safe)
+        return projected
+
     def model_message(self, message):
         if not isinstance(message, AIMessage) or message.invalid_tool_calls:
             raise EngineFailure("invalid_tool_protocol")
@@ -58,6 +71,8 @@ class EnginePayloadPolicy:
         calls = [{"id": call["id"], "name": call["name"], "args": self.arguments(call["args"]), "type": "tool_call"}
                  for call in message.tool_calls]
         if len(calls) > 16 or len({call["id"] for call in calls}) != len(calls) or any(not isinstance(call["id"], str) or not 1 <= len(call["id"]) <= 128 for call in calls):
+            raise EngineFailure("invalid_tool_protocol")
+        if any(not isinstance(call["name"], str) or not call["name"].strip() for call in calls):
             raise EngineFailure("invalid_tool_protocol")
         if has_tool_frame(str(content or "")):
             if not calls:
@@ -79,11 +94,17 @@ class EnginePayloadPolicy:
                 error = json.loads(content)
             except (TypeError, ValueError):
                 error = None
-            allowed = {"not_found", "invalid_tool_arguments", "business_read_failed", "unknown_tool"} | PROPOSAL_TOOL_ERRORS
-            content = runtime_payload(error) if (isinstance(error, dict) and set(error) == {"tool", "status", "code"}
-                and error.get("status") == "error" and error.get("code") in allowed
-                and isinstance(error.get("tool"), str) and error["tool"].replace("_", "").isalnum()
-                and len(error["tool"]) <= 64) else "invalid_tool_arguments"
+            allowed = {"not_found", "invalid_tool_arguments", "business_read_failed", "unknown_tool", "diagnostic_not_authorized"} | PROPOSAL_TOOL_ERRORS
+            basic = isinstance(error, dict) and error.get("status") == "error" and isinstance(error.get("code"), str)
+            detail = safe_proposal_error_detail(error) if basic else None
+            if (basic and error.get("code") in allowed
+                    and isinstance(error.get("tool"), str) and error["tool"].replace("_", "").isalnum()
+                    and len(error["tool"]) <= 64
+                    and (set(error) == {"tool", "status", "code"}
+                         or (set(error) == {"tool", "status", "code", "detail"} and detail is not None))):
+                content = runtime_payload(error)
+            else:
+                content = "invalid_tool_arguments"
         if not isinstance(content, str):
             try:
                 content = runtime_payload(content)

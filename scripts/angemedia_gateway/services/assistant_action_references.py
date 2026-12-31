@@ -24,9 +24,12 @@ def _local_path(locator):
     return path
 
 
+REFERENCE_FIELDS = ('image', 'images', 'reference_images', 'mask', 'markup', 'first_frame', 'last_frame', 'audios', 'videos')
+
+
 def inspect_references(request):
     locators = []
-    for field in ('image', 'images', 'reference_images', 'mask', 'markup', 'first_frame', 'last_frame', 'audios', 'videos'):
+    for field in REFERENCE_FIELDS:
         value = request.get(field)
         values = value if isinstance(value, list) else [value] if value else []
         for item in values:

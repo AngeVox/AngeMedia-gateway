@@ -135,6 +135,95 @@ class UploadAssetWriteTest(unittest.TestCase):
         asset = self._read_asset_by_relative_path(upload_filename)
         self.assertIsNotNone(asset)
 
+    def test_original_name_search_matches_display_and_summary_after_real_uploads(self) -> None:
+        self.login_admin()
+        # Duplicate human-readable names are valid; their files and asset IDs remain distinct.
+        from PIL import Image
+        png = io.BytesIO()
+        Image.new("RGB", (2, 2), "red").save(png, "PNG")
+        stored = [self._make_upload("Été春天_Cover50%.png", png.getvalue())["data"][0]["filename"]
+                  for _ in range(2)]
+        self._make_upload("春天XCover50Y.png", png.getvalue())
+        params = {"q": "_cover50%", "source": "upload", "media_type": "image", "limit": 1}
+        rows = []
+        for offset in (0, 1, 2):
+            page = self.client.get("/v1/assets", params={**params, "offset": offset}).json()
+            self.assertEqual(page["summary"], {"total": 2, "image": 2, "video": 0,
+                                              "size_bytes": 2 * len(png.getvalue())})
+            self.assertEqual(page["total"], 2)
+            rows.extend(page["data"])
+        self.assertEqual(self.client.get("/v1/assets", params={"q": "ÉTÉ春天"}).json()["total"], 2)
+        self.assertEqual({row["filename"] for row in rows}, set(stored))
+        self.assertEqual(len({row["id"] for row in rows}), 2)
+        for row in rows:
+            self.assertEqual(row["display_name"], "Été春天_Cover50%.png")
+            self.assertEqual(row["url_path"], "/uploads/" + row["filename"])
+            self.assertEqual(self.client.get("/v1/assets/" + row["id"]).json()["data"], row)
+            self.assertNotIn("local_path", row)
+
+    def test_legacy_path_only_reveals_basename_and_ambiguous_labels_are_omitted(self) -> None:
+        self.login_admin()
+        record = self._make_upload("cat.png")["data"][0]
+        # Simulate historical client metadata, not a filesystem lookup.
+        with sqlite3.connect(self._db_path) as conn:
+            conn.execute("UPDATE uploads SET original_filename=? WHERE id=?",
+                         ("C:\\private-folder\\备用/照\u202e片.png", record["id"]))
+        def search(query):
+            return self.client.get("/v1/assets", params={"q": query}).json()
+        matched = search("照片")
+        self.assertEqual(matched["total"], 1)
+        row = matched["data"][0]
+        self.assertEqual(row["display_name"], "照片.png")
+        self.assertEqual(search("private-folder")["summary"]["total"], 0)
+        self.assertNotIn("private-folder", self.client.get("/v1/assets/" + row["id"]).text)
+        with sqlite3.connect(self._db_path) as conn:
+            conn.execute("INSERT INTO uploads(id,filename,original_filename,url,local_path,created_at) "
+                         "SELECT ?,filename,?,url,local_path,created_at FROM uploads WHERE id=?",
+                         ("older-collision", "other.png", record["id"]))
+        self.assertEqual(search("照片")["total"], 0)
+        fallback = search(record["filename"])
+        self.assertEqual(fallback["total"], 1)
+        self.assertNotIn("display_name", fallback["data"][0])
+        for route in ("/v1/uploads/" + record["id"], "/v1/assets/" + row["id"]):
+            self.assertEqual(self.client.delete(route).status_code, 409)
+        self.assertEqual(search(record["filename"])["total"], 1)
+        self.assertTrue((self._upload_dir / record["filename"]).is_file())
+
+
+    def test_either_deletion_entry_removes_only_matching_storage_key(self):
+        self.login_admin()
+        first, second, third = [self._make_upload("same.png")["data"][0] for _ in range(3)]
+        gallery = "/v1/assets"
+        uploads = "/v1/uploads"
+        def artwork():
+            return {r["filename"]: r["id"] for r in
+                    self.client.get(gallery, params={"q": "same.png"}).json()["data"]}
+        assets = artwork()
+        visitor = TestClient(app)
+        self.assertEqual(visitor.get(gallery, params={"q": "same.png"}).status_code, 401)
+        self.assertEqual(visitor.get(gallery + "/" + assets[first["filename"]]).status_code, 401)
+        self.assertEqual(visitor.delete(gallery + "/" + assets[first["filename"]]).status_code, 401)
+        self.assertEqual(visitor.delete(uploads + "/" + first["id"]).status_code, 401)
+        for record, url in ((first, uploads + "/" + first["id"]), (second, gallery + "/" + assets[second["filename"]])):
+            self.assertEqual(self.client.delete(url).status_code, 200)
+            self.assertFalse((self._upload_dir / record["filename"]).exists())
+            self.assertNotIn(record["filename"], artwork())
+            self.assertEqual(self.client.get(gallery + "/" + assets[record["filename"]]).status_code, 404)
+        self.assertEqual(artwork(), {third["filename"]: assets[third["filename"]]})
+        self.assertEqual([r["id"] for r in self.client.get(uploads).json()["data"]], [third["id"]])
+        self.assertTrue((self._upload_dir / third["filename"]).is_file())
+
+    def test_failed_catalog_write_rolls_back_upload_and_private_file(self):
+        self.login_admin()
+        from fastapi import HTTPException
+        with patch("angemedia_gateway.routes.storage.save_asset",
+                   side_effect=HTTPException(status_code=503, detail="fixture busy")):
+            resp = self.client.post("/v1/uploads", files={"files": ("cover.png", io.BytesIO(b"test"), "image/png")})
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(self.client.get("/v1/uploads").json()["data"], [])
+        self.assertEqual(self.client.get("/v1/assets").json()["total"], 0)
+        self.assertEqual(list(self._upload_dir.iterdir()), [])
+
     def test_jpg_upload_creates_asset(self) -> None:
         """上传 .jpg 文件后产生 asset 记录。"""
         self.login_admin()

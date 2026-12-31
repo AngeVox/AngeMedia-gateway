@@ -36,13 +36,17 @@ x-gateway-volumes: &gateway-volumes
 
 services:
   api:
-    image: ${ANGEMEDIA_IMAGE:-angemedia-gateway:v0.2.15-local}
+    image: ${ANGEMEDIA_IMAGE:-angemedia-gateway:v0.2.16-local}
     build:
       context: .
       dockerfile: Dockerfile
     ports:
       - "${ANGEMEDIA_HOST_PORT:-9892}:8000"
-    environment: *gateway-environment
+    environment:
+      <<: *gateway-environment
+      ANGE_WEB_SEARCH_BACKEND: ${ANGE_WEB_SEARCH_BACKEND:-disabled}
+      ANGE_WEB_SEARCH_SEARXNG_URL: ${ANGE_WEB_SEARCH_SEARXNG_URL:-}
+      ANGE_WEB_SEARCH_BRAVE_API_KEY: ${ANGE_WEB_SEARCH_BRAVE_API_KEY:-}
     volumes: *gateway-volumes
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
@@ -65,7 +69,7 @@ services:
     restart: unless-stopped
 
   worker:
-    image: ${ANGEMEDIA_IMAGE:-angemedia-gateway:v0.2.15-local}
+    image: ${ANGEMEDIA_IMAGE:-angemedia-gateway:v0.2.16-local}
     build:
       context: .
       dockerfile: Dockerfile
@@ -75,10 +79,16 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -m celery --app=angemedia_gateway.queue.celery_app:celery_app inspect --destination=\"celery@$$(hostname)\" --timeout=3 ping >/dev/null 2>&1"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
     restart: unless-stopped
 
   dispatcher:
-    image: ${ANGEMEDIA_IMAGE:-angemedia-gateway:v0.2.15-local}
+    image: ${ANGEMEDIA_IMAGE:-angemedia-gateway:v0.2.16-local}
     build:
       context: .
       dockerfile: Dockerfile

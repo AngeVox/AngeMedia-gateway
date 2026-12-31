@@ -67,6 +67,8 @@ function providerRow(provider, openDrawer, state, updateCounts) {
   });
   const testConnection = button(t('providers.builtinTestConnection'), { size: 'sm', variant: 'secondary', onClick: () => state.test(providerId, () => row.isConnected) });
   testConnection.classList.add('provider-test-button', 'builtin-provider-row-test');
+  const providerName = safeText(provider.display_name || providerId, 96);
+  configure.setAttribute('aria-label', `${t('providers.configureAction')} · ${providerName}`);
   const enabled = el('div'), secret = el('div'), connection = el('div', { class: 'provider-connection-status provider-connection-status-compact', role: 'status' });
   const baseValue = el('span', { class: 'truncate' });
   const typeMedia = providerMediaLabel(provider);
@@ -88,6 +90,7 @@ function providerRow(provider, openDrawer, state, updateCounts) {
     baseValue.title = provider.base_url_override || t('providers.baseUrlDefault');
     testConnection.disabled = configure.disabled = !!action;
     testConnection.textContent = t(action === 'test' ? 'providers.builtinTesting' : 'providers.builtinTestConnection');
+    testConnection.setAttribute('aria-label', `${testConnection.textContent} · ${providerName}`);
     renderConnectionEvidence(connection, action === 'test' ? { status: 'testing' } : provider.connection_evidence, { compact: true });
     updateCounts();
   }, { isCurrent: () => row.isConnected, dispose: () => disposeConnectionEvidence(connection) });
@@ -142,7 +145,7 @@ export function renderBuiltinConfigPanel(providers, reload, catalog = {}) {
     return row;
   });
   const noMatches = el('div', { class: 'builtin-provider-filter-empty', hidden: true }, t('providers.noProviderMatches'));
-  const visibleCount = el('span', { class: 'provider-registry-count' });
+  const visibleCount = el('span', { class: 'provider-registry-count', role: 'status' });
   function applyFilter() {
     const query = search.value.trim().toLocaleLowerCase();
     let count = 0;

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import closing
 from pathlib import Path
 import sqlite3
@@ -91,6 +92,33 @@ class AssistantSupervisorTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(supervisor.active_count, 1)
         release.set()
         self.assertEqual((await supervisor.execute(run_id))["status"], "succeeded")
+
+    async def test_recovery_does_not_resend_ambiguous_model_call(self):
+        calls = []
+        async def runner(context):
+            calls.append(context.lease.run_id)
+            return RunResult()
+        supervisor = self.controller(runner)
+        for state in ("expired", "paused"):
+            for finished, expected in ((False, "upstream_result_unknown"), (True, "upstream_result_uncommitted")):
+                with self.subTest(state=state, finished=finished):
+                    run_id = self.admit()
+                    owner = self.repo.claim(run_id, lease_ms=90)
+                    self.repo.reserve_call(owner, "model")
+                    self.repo.append_event(owner, "model_started")
+                    if finished:
+                        self.repo.append_event(owner, "model_finished")
+                    if state == "paused":
+                        self.repo.pause(owner)
+                    else:
+                        self.now += 91
+                    result = await supervisor.execute(run_id)
+                    self.assertEqual(result["status"], "failed")
+                    self.assertEqual(json.loads(result["output_json"])["error_code"], expected)
+                    self.assertEqual((result["model_calls"], calls), (1, []))
+                    self.assertEqual(await supervisor.execute(run_id), result)
+                    with self.assertRaises(RunLeaseLost):
+                        self.repo.finish(owner, answer="stale")
 
     async def test_explicit_cancel_is_durable_and_prevents_followup_calls(self):
         entered, stopped = asyncio.Event(), asyncio.Event()
@@ -191,6 +219,138 @@ class AssistantSupervisorTest(unittest.IsolatedAsyncioTestCase):
         result = await asyncio.wait_for(task, 3)
         self.assertEqual(result["status"], "timed_out")
         self.assertTrue(stopped.is_set())
+
+    async def test_deadline_persists_timeout_even_when_real_clock_heartbeat_is_blocked(self):
+        self.repo = AssistantRunRepository(db_path=self.repo.db_path)
+        run_id = self.admit(timeout_ms=2000)
+        entered = asyncio.Event()
+        locked, renewing, timing_out = threading.Event(), threading.Event(), threading.Event()
+        original_renew, original_timeout = self.repo.renew, self.repo.timeout_owned
+        contexts = []
+
+        def watch_renew(*args, **kwargs):
+            if locked.is_set():
+                renewing.set()
+            return original_renew(*args, **kwargs)
+
+        def watch_timeout(*args, **kwargs):
+            timing_out.set()
+            return original_timeout(*args, **kwargs)
+
+        canceled = asyncio.Event()
+        async def runner(context):
+            contexts.append(context)
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                canceled.set()
+
+        supervisor = AssistantRunSupervisor(self.repo, runner, lease_ms=3000, heartbeat_ms=50)
+        self.controllers.append(supervisor)
+        with patch.object(self.repo, "renew", watch_renew), patch.object(self.repo, "timeout_owned", watch_timeout):
+            task = asyncio.create_task(supervisor.execute(run_id))
+            with closing(sqlite3.connect(self.repo.db_path, isolation_level=None)) as conn:
+                try:
+                    await asyncio.wait_for(entered.wait(), 5)
+                    conn.execute("BEGIN IMMEDIATE")
+                    locked.set()
+                    self.assertTrue(await asyncio.to_thread(renewing.wait, 5))
+                    self.assertTrue(await asyncio.to_thread(timing_out.wait, 5))
+                    self.assertFalse(task.done())
+                    self.assertTrue(contexts[0]._stopped.is_set())
+                    # The timeout write is still blocked; the cancellable engine isn't.
+                    await asyncio.wait_for(canceled.wait(), 1)
+                finally:
+                    if conn.in_transaction:
+                        conn.rollback()
+            finished = await asyncio.wait_for(task, 5)
+        self.assertEqual(finished["status"], "timed_out")
+        self.assertEqual(self.repo.get(run_id)["status"], "timed_out")
+        self.assertEqual(self.repo.events(run_id)[-1]["event_type"], "timed_out")
+        self.assertEqual(list_assistant_messages(self.session), [])
+
+    async def test_observed_heartbeat_deadline_remains_terminal_after_wall_rollback(self):
+        entered = asyncio.Event()
+        run_id = self.admit(timeout_ms=10000)
+        original_renew = self.repo.renew
+
+        def expire_then_rollback(*args, **kwargs):
+            if not entered.is_set():
+                return original_renew(*args, **kwargs)
+            self.now = 11000
+            try:
+                return original_renew(*args, **kwargs)
+            finally:
+                self.now = 500
+
+        async def runner(context):
+            entered.set()
+            await asyncio.Event().wait()
+
+        with patch.object(self.repo, "renew", expire_then_rollback):
+            finished = await asyncio.wait_for(self.controller(runner).execute(run_id), 5)
+        self.assertEqual(finished["status"], "timed_out")
+        self.assertEqual(self.repo.get(run_id)["status"], "timed_out")
+        self.assertEqual(list_assistant_messages(self.session), [])
+
+    async def test_final_write_lock_cannot_publish_after_monotonic_deadline_and_wall_rollback(self):
+        run_id = self.admit(timeout_ms=1500)
+        entered, return_answer = asyncio.Event(), asyncio.Event()
+        finishing = threading.Event()
+        original_finish = self.repo.finish
+        contexts = []
+
+        def watch_finish(*args, **kwargs):
+            finishing.set()
+            return original_finish(*args, **kwargs)
+
+        async def runner(context):
+            contexts.append(context)
+            entered.set()
+            await return_answer.wait()
+            return RunResult(answer="过时结果")
+
+        supervisor = AssistantRunSupervisor(self.repo, runner, lease_ms=3000, heartbeat_ms=100)
+        self.controllers.append(supervisor)
+        with patch.object(self.repo, "finish", watch_finish):
+            task = asyncio.create_task(supervisor.execute(run_id))
+            with closing(sqlite3.connect(self.repo.db_path, isolation_level=None)) as conn:
+                try:
+                    await asyncio.wait_for(entered.wait(), 5)
+                    conn.execute("BEGIN IMMEDIATE")
+                    return_answer.set()
+                    self.assertTrue(await asyncio.to_thread(finishing.wait, 5))
+                    self.now = 500
+                    await self.until(lambda: contexts[0].lease.deadline_reached(self.now, contexts[0].deadline_ms))
+                    self.assertFalse(task.done())
+                finally:
+                    return_answer.set()
+                    if conn.in_transaction:
+                        conn.rollback()
+            finished = await asyncio.wait_for(task, 5)
+        self.assertEqual(finished["status"], "timed_out")
+        self.assertEqual(self.repo.get(run_id)["status"], "timed_out")
+        self.assertEqual(list_assistant_messages(self.session), [])
+
+    async def test_deadline_crossed_inside_final_transaction_rolls_back_answer(self):
+        run_id = self.admit(timeout_ms=10000)
+        original_message = self.repo._message
+
+        def advance_after_message(*args, **kwargs):
+            message = original_message(*args, **kwargs)
+            self.now = 11000
+            return message
+
+        async def runner(context):
+            return RunResult(answer="过时结果")
+
+        with patch.object(self.repo, "_message", advance_after_message):
+            finished = await self.controller(runner).execute(run_id)
+        self.assertEqual(finished["status"], "timed_out")
+        self.assertEqual(self.repo.get(run_id)["output_json"], "{}")
+        self.assertEqual(list_assistant_messages(self.session), [])
+        self.assertNotIn("message_published", [event["event_type"] for event in self.repo.events(run_id)])
 
     async def test_budget_exhaustion_remains_terminal_even_if_engine_returns_success(self):
         async def runner(context):

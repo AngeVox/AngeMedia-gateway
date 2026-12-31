@@ -1,5 +1,7 @@
 """动作执行测试共用正式worker、持久化和可观察的供应商夹具。"""
 from __future__ import annotations
+from image_fixture_support import PNG
+from video_fixture_support import MP4
 
 from contextlib import closing
 import json
@@ -17,6 +19,7 @@ from angemedia_gateway.services.video_execution import VideoExecutionService
 from angemedia_gateway.services.video_job_worker import VideoJobWorker
 from angemedia_gateway.services.video_asset_import import VideoAssetImportResult
 from angemedia_gateway.services.worker_runtime import WorkerRuntime
+from angemedia_gateway.video_models import is_agnes_video_modern
 
 
 class ActionWorkerFixture(ActionFixture):
@@ -36,7 +39,7 @@ class ActionWorkerFixture(ActionFixture):
 
     def image_result(self):
         output = self.output / 'action.png'
-        output.write_bytes(b'\x89PNG\r\n\x1a\nfixture-output')
+        output.write_bytes(PNG)
         return {'data': [{'url': C.PUBLIC_BASE_URL + '/generated/action.png', 'local_path': str(output)}]}
 
     def image_runtime(self, *, generate=None, providers=None, custom_generate=None):
@@ -60,21 +63,27 @@ class ActionWorkerFixture(ActionFixture):
             request['image'] = '/uploads/frame.png'
         return self.propose(kind='video', request=request)
 
-    def video_runtime(self, *, on_submit=None, on_poll=None):
+    def video_runtime(self, *, on_submit=None, on_poll=None, receipt="action-video-task"):
         async def submit(request):
             self.calls.append(('submit', request.prompt))
             if on_submit is not None:
                 on_submit(request)
-            return {'task_id': 'action-video-task', 'status': 'queued'}
+            if is_agnes_video_modern(request.model):
+                # Modern Agnes has distinct async-task and query-video identities. These
+                # mocks implement the adapter contract, not a conflated upstream task id.
+                return {'video_id': receipt, 'task_id': 'action-async-task', 'status': 'queued'}
+            return {'task_id': receipt, 'status': 'queued'}
         async def poll(task_id, *, model_name=None):
+            if task_id != receipt:
+                raise AssertionError('poll must use the query video identity')
             self.calls.append(('poll', task_id))
             self.poll_models = [*getattr(self, 'poll_models', []), model_name]
             if on_poll is not None:
                 on_poll(task_id)
             return {'task_id': task_id, 'status': 'completed', 'video_url': 'https://example.invalid/action.mp4'}
-        async def import_completed(task_id, result):
+        async def import_completed(task_id, result, *, storage_id):
             self.calls.append(('import', task_id))
-            output = self.output / 'action.mp4'; output.write_bytes(b'fixture-video')
+            output = self.output / 'action.mp4'; output.write_bytes(MP4)
             return VideoAssetImportResult({'task_id': task_id, 'status': 'completed',
                 'video_url': C.PUBLIC_BASE_URL + '/generated/action.mp4', 'local_path': str(output), 'localized': True}, 1)
         worker = VideoJobWorker(executor=VideoExecutionService(provider=SimpleNamespace(submit_task=submit, poll_task=poll)),

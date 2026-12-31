@@ -8,7 +8,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from datetime import datetime
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -28,6 +29,7 @@ from angemedia_gateway.state import (  # noqa: E402
     init_db,
     update_job_status,
 )
+from angemedia_gateway.queue.celery_backend import QueueUnavailable  # noqa: E402
 from angemedia_gateway.repositories.settings import upsert_custom_provider  # noqa: E402
 from angemedia_gateway.services.assistant_business_reads import read_queue  # noqa: E402
 from angemedia_gateway.services.diagnostics_summary import DiagnosticsSummaryService  # noqa: E402
@@ -35,6 +37,7 @@ from angemedia_gateway.services.diagnostics_summary import DiagnosticsSummarySer
 
 class DiagnosticsSummaryApiTest(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"QUEUE_ENABLED": "true", "QUEUE_BACKEND": "local"}))
         self._tmp_dir = tempfile.mkdtemp(prefix="diagnostics-api-test-")
         self._db_path = Path(self._tmp_dir) / "secret-test.db"
         self._output_dir = Path(self._tmp_dir) / "absolute-output"
@@ -111,8 +114,44 @@ class DiagnosticsSummaryApiTest(unittest.TestCase):
                 result, _ = read_queue({})
                 assets.assert_not_called()
                 retention.assert_not_called()
+        first_checked_at = datetime.fromisoformat(full["queue"].pop("checked_at"))
+        next_checked_at = datetime.fromisoformat(result["queue"].pop("checked_at"))
+        self.assertGreaterEqual(next_checked_at, first_checked_at)
         self.assertEqual(result, {section: full[section] for section in ("queue", "dispatches")})
         self.assertEqual(result["queue"]["status_counts"]["queued"], 1)
+        self.assertEqual(result["queue"]["check_scope"], "disabled")
+        self.assertIsNone(result["queue"]["healthy"])
+
+    def test_health_reports_broker_failure_and_directory_presence_only(self) -> None:
+        self.login_admin()
+        backend = Mock()
+        backend.healthcheck.side_effect = QueueUnavailable("fixture connection failure")
+        with (
+            patch.dict(os.environ, {"QUEUE_ENABLED": "true", "QUEUE_BACKEND": "celery"}),
+            patch("angemedia_gateway.services.diagnostics_summary.create_queue_backend", return_value=backend),
+        ):
+            response = self.client.get("/v1/admin/diagnostics/summary")
+        self.assertEqual(response.status_code, 200, response.text)
+        data = response.json()["data"]
+        self.assertEqual(data["health"]["status"], "degraded")
+        self.assertEqual(data["health"]["scope"], "local_configuration_and_connectivity")
+        self.assertFalse(data["health"]["media_write_verified"])
+        self.assertFalse(data["health"]["worker_liveness_verified"])
+        self.assertFalse(data["health"]["generation_verified"])
+        self.assertFalse(data["queue"]["healthy"])
+        self.assertEqual(data["queue"]["check_scope"], "broker_connection")
+        self.assertTrue(data["media"]["generated"]["exists"])
+        self.assertTrue(data["media"]["generated"]["is_directory"])
+        self.assertIsNone(data["media"]["generated"]["writable"])
+        self.assertFalse(data["media"]["generated"]["write_verified"])
+        path = self._output_dir / "not-directory"
+        path.write_text("file", encoding="utf-8")
+        with patch.object(C, "OUTPUT_DIR", path):
+            broken = DiagnosticsSummaryService().assistant_summary()
+        self.assertEqual(broken["health"]["status"], "degraded")
+        self.assertTrue(broken["media"]["generated"]["exists"])
+        self.assertFalse(broken["media"]["generated"]["is_directory"])
+        self.assertFalse(broken["media"]["generated"]["writable"])
 
     def test_summary_returns_safe_sections(self) -> None:
         failed = create_job(

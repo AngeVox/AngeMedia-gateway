@@ -1,6 +1,7 @@
 """账户会话仓库；授权与数据访问共用事务，不接触模型或HTTP。"""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -9,6 +10,9 @@ from uuid import UUID, uuid4, uuid5
 from .. import config as C
 from ..assistant_sanitizer import present_assistant_message, sanitize_assistant_text
 from ..db.connection import db_transaction
+from ..assistant_search_projection import public_search_observation
+from ..assistant_search_answer import search_answer_components, search_history_fact, search_interpretation
+from ..assistant_business_observation import answer_receipt, business_observations
 from ..helpers import now_iso
 from ..assistant_runtime_contract import RunRequestConflict
 from .assistant_sessions import archive_assistant_session
@@ -34,6 +38,38 @@ def require_conversation_owner(conn: sqlite3.Connection, session_id: str, userna
 
 def _session(row: sqlite3.Row) -> dict[str, Any]:
     return {**dict(row), "title": sanitize_assistant_text(row["title"], limit=120)}
+
+
+def _history_messages(conn, session_id, rows, *, for_model=False) -> list[dict]:
+    messages = [present_assistant_message(row) for row in reversed(rows)]
+    answers = {message["id"]: message for message in messages if message["role"] == "assistant"}
+    if answers:
+        # One indexed lookup per page (max 100 messages), never the entire conversation.
+        linked = conn.execute(
+            "SELECT json_extract(e.payload_json,'$.message_id') AS answer_id,r.id AS run_id,r.output_json,"
+            "json_extract(r.input_json,'$.language') AS language,json_extract(r.input_json,'$.web_search_query') AS query "
+            "FROM assistant_run_events e JOIN assistant_runs r ON r.id=e.run_id "
+            "WHERE e.event_type='message_published' AND r.runtime_managed=1 AND r.session_id=? "
+            "AND json_extract(e.payload_json,'$.message_id') IN (" + ",".join("?" for _ in answers) + ")",
+            (session_id, *answers),
+        ).fetchall()
+        receipts = {} if for_model else business_observations(conn, (row["run_id"] for row in linked))
+        for row in linked:
+            output = json.loads(row["output_json"])
+            if not for_model and (receipt := answer_receipt(receipts.get(row["run_id"]), output)):
+                answers[row["answer_id"]]["business_observation"] = receipt
+            if isinstance(output, dict) and (card := public_search_observation(output.get("web_search"))):
+                message = answers[row["answer_id"]]
+                if for_model:
+                    message["content"] = search_history_fact(card)
+                else:
+                    message["web_search"] = card
+                    if output.get("search_answer_version") != 2:
+                        # Do not re-publish old ungrounded prose as evidence; storage stays untouched.
+                        message["content"], _ = search_answer_components(card, "", row["language"], row["query"] or "")
+                    elif projected := search_interpretation(output.get("search_interpretation"), card):
+                        message["search_interpretation"] = projected
+    return messages
 
 
 class AssistantConversationRepository:
@@ -110,7 +146,7 @@ class AssistantConversationRepository:
             ).fetchall()
             has_older = len(rows) > message_limit
             rows = rows[:message_limit]
-            return {"session": session, "messages": [present_assistant_message(row) for row in reversed(rows)],
+            return {"session": session, "messages": _history_messages(conn, session_id, rows),
                 "message_total": total, "message_limit": message_limit, "has_older": has_older,
                 "before": rows[-1]['id'] if rows else None}
 

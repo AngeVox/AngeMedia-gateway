@@ -302,7 +302,18 @@ class GatewayApiKeyLastUsedTest(unittest.TestCase):
         key_id = key_item["id"]
         record = self._get_key_record(key_id)
         self.assertIsNone(record["last_used_at"])
-        resp = self.client.get("/v1/models", headers={"Authorization": f"Bearer {key}"})
+        import asyncio
+        from unittest.mock import patch
+        from angemedia_gateway.repositories.gateway_keys import update_gateway_api_key_last_used
+
+        def record_use(*args, **kwargs):
+            # The SQLite update may have to wait for a concurrent writer.
+            with self.assertRaises(RuntimeError):
+                asyncio.get_running_loop()
+            return update_gateway_api_key_last_used(*args, **kwargs)
+
+        with patch("angemedia_gateway.runtime.update_gateway_api_key_last_used", side_effect=record_use):
+            resp = self.client.get("/v1/models", headers={"Authorization": f"Bearer {key}"})
         self.assertEqual(resp.status_code, 200, resp.text)
         record = self._get_key_record(key_id)
         self.assertIsNotNone(record["last_used_at"])

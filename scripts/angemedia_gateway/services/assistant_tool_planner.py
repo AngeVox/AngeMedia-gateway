@@ -4,8 +4,9 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from ..providers.catalog.loader import load_provider_catalog
+from ..providers.catalog.snapshot import get_catalog
 from .assistant_skills import AssistantSkill, load_assistant_skill
+from .assistant_knowledge_base import catalog_overview_query, identity_query
 
 _JOB_ID_RE = re.compile(r"\b[a-fA-F0-9]{32}\b")
 _JOB_TERMS = ("job", "任务", "失败", "failed", "报错", "error", "重试", "retry")
@@ -31,21 +32,24 @@ def extract_job_id(message: str) -> str | None:
 
 def _catalog_terms() -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     try:
-        catalog = load_provider_catalog()
+        catalog = get_catalog()
     except Exception:
         return [], []
-    providers: list[tuple[str, str]] = []
-    for item in catalog.providers:
-        providers.append((item.id.lower(), item.id))
-        providers.append((item.display_name.lower(), item.id))
-    models: list[tuple[str, str]] = []
-    for item in catalog.models:
-        for value in (item.id, item.provider_model, *item.aliases):
-            if value:
-                models.append((str(value).lower(), item.id))
-    providers.sort(key=lambda item: len(item[0]), reverse=True)
-    models.sort(key=lambda item: len(item[0]), reverse=True)
-    return providers, models
+    # Editable display names are hints for read tools, never selection authority.
+    # Stable IDs always take precedence; ambiguous alternative names are omitted.
+    def terms(entries, alternatives):
+        stable = {item.id.lower(): item.id for item in entries}
+        aliases = {}
+        for item in entries:
+            for name in alternatives(item):
+                if name:
+                    aliases.setdefault(name.lower(), set()).add(item.id)
+        result = {name: next(iter(ids)) for name, ids in aliases.items() if len(ids) == 1}
+        result.update(stable)
+        return sorted(result.items(), key=lambda pair: -len(pair[0]))
+
+    return (terms(catalog.providers, lambda p: (p.display_name,)),
+            terms(catalog.models, lambda m: (m.provider_model, *m.aliases)))
 
 
 def extract_provider_id(message: str) -> str | None:
@@ -71,6 +75,9 @@ def select_chat_skill(message: str) -> AssistantSkill:
     lowered = text.lower()
     if extract_job_id(text):
         return load_assistant_skill("job_diagnostician")
+    if identity_query(text) or (catalog_overview_query(text) and not extract_provider_id(text)
+                                and not any(term in lowered for term in _CONNECTION_TERMS)):
+        return load_assistant_skill("angemedia_faq")
     if any(term in lowered for term in _SYSTEM_TERMS):
         return load_assistant_skill("system_diagnostician")
     if extract_provider_id(text) or extract_model_id(text) or any(term in lowered for term in _CHANNEL_TERMS):

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import re
 import unittest
+
+import yaml
 from pathlib import Path
 
 
@@ -59,7 +61,6 @@ class RepositoryContractTest(unittest.TestCase):
             "docker/setup-buildx-action@v3",
             "docker/build-push-action@v6",
             "platforms: linux/amd64,linux/arm64",
-            "push: " + chr(36) + "{{ env.PUBLISH_IMAGE == 'true' }}",
         ]
         for value in required:
             with self.subTest(value=value):
@@ -68,6 +69,23 @@ class RepositoryContractTest(unittest.TestCase):
         self.assertLess(text.index("docker/setup-qemu-action@v3"), text.index("docker/setup-buildx-action@v3"))
         self.assertLess(text.index("docker/setup-buildx-action@v3"), text.index("docker/build-push-action@v6"))
         self.assertNotIn("load: true", text)
+
+        # The immutable release path publishes only a digest until both
+        # architecture checks have completed. Manual publication stays on edge.
+        workflow = yaml.safe_load(text)
+        steps = workflow["jobs"]["docker"]["steps"]
+        build, = [step for step in steps if step.get("uses") == "docker/build-push-action@v6"]
+        self.assertEqual(build["with"]["platforms"], "linux/amd64,linux/arm64")
+        self.assertEqual(build["with"]["push"], "${{ github.event_name != 'push' && env.PUBLISH_IMAGE == 'true' }}")
+        self.assertEqual(build["with"]["tags"], "${{ github.event_name != 'push' && steps.meta.outputs.tags || '' }}")
+        self.assertEqual(build["with"]["outputs"], "${{ github.event_name == 'push' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE_NAME) || '' }}")
+        metadata, = [step for step in steps if step.get("id") == "meta"]
+        self.assertIn("type=raw,value=edge", metadata["with"]["tags"])
+        self.assertNotIn("value=latest", metadata["with"]["tags"])
+        publish, = [step for step in steps if step.get("id") == "verified"]
+        self.assertEqual(publish["if"], "github.event_name == 'push'")
+        self.assertLess(publish["run"].index("image-index.sh verify"), publish["run"].index("imagetools create"))
+        self.assertIn('[[ "$published" == "$INDEX_DIGEST" ]]', publish["run"])
 
     def test_public_repository_has_no_development_handoff_docs(self) -> None:
         forbidden = []

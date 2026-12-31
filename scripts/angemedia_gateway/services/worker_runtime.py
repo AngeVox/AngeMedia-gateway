@@ -11,6 +11,7 @@ from ..repositories.job_attempts import create_job_attempt, get_job_attempt
 from ..repositories.job_events import append_job_event
 from ..repositories.jobs import get_job, update_job_attempt_summary
 from ..repositories.settings import apply_saved_config_to_runtime
+from .job_catalog import JobCatalogUnavailable, hold_message, job_catalog_scope
 from .job_stage_registry import JobStageRegistry
 from .image_async_worker import staged_image_job
 from .layer_image_admission import is_layer_image_job
@@ -59,7 +60,7 @@ class WorkerRuntime:
                 and str(job.get("status")) in {"queued", "running"}
                 and str(job.get("stage")) == message.stage
             ):
-                return handler(message, job)
+                return self._execute(handler, message, job)
             append_job_event(
                 message.job_id,
                 "worker_duplicate_message",
@@ -98,7 +99,7 @@ class WorkerRuntime:
 
         handler = self.registry.get(message.stage)
         if handler is not None:
-            return handler(message, job)
+            return self._execute(handler, message, job)
 
         completed_at = now_iso()
         with db_transaction(immediate=True) as conn:
@@ -136,6 +137,16 @@ class WorkerRuntime:
                 conn=conn,
             )
         return self._result(message, "not_implemented")
+
+    def _execute(self, handler, message, job):
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(job_catalog_scope(job))
+            except JobCatalogUnavailable:
+                hold_message(message, job)
+                return self._result(message, "catalog_snapshot_unavailable")
+            return handler(message, job)
 
     @staticmethod
     def _result(message: JobStageMessage, status: str) -> dict[str, Any]:

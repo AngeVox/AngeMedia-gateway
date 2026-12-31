@@ -49,10 +49,10 @@ function openAssets(jobId) {
   navigate('#/assets');
 }
 
-function actions(jobId, href, asset) {
+function actions(jobId, href, asset, linked) {
   return el('div', { class: 'action-row creator-actions' },
     button(t('generateResult.viewJob'), { onClick: () => openJob(jobId) }),
-    button(t('generateResult.viewAssets'), { onClick: () => openAssets(jobId) }),
+    linked ? button(t('generateResult.viewAssets'), { onClick: () => openAssets(jobId) }) : null,
     href ? linkButton(t('common.download'), href, {
       variant: 'primary',
       download: buildAssetDownloadName(asset),
@@ -117,6 +117,9 @@ function renderFailure(target, detail, prompt, refresh) {
 
 function renderSuccess(target, detail, mediaType, prompt, refresh) {
   const { path, asset } = resultPath(detail, mediaType);
+  // Legacy records can have an accessible generation file but no asset owned
+  // by this job. Do not send the user to a job-filtered empty gallery.
+  const linked = !!path && safeAssetHref(firstAsset(detail, mediaType)?.url_path || '') === path;
   const href = api.assetUrl(path);
   const previewHref = api.assetUrl(path, { preview: true });
   const preview = previewHref && mediaType === 'video'
@@ -140,8 +143,9 @@ function renderSuccess(target, detail, mediaType, prompt, refresh) {
         { label: t('generateImage.model'), value: safeText(detail?.model, 96) },
         { label: t('generateImage.duration'), value: detail?.duration_ms ? formatDuration(detail.duration_ms) : '' },
       ]),
-      actions(detail?.job_id, href, { id: detail?.job_id, ...asset, url_path: path, media_type: mediaType }),
-      !href ? refreshButton(refresh) : null,
+      href && !linked ? el('p', { class: 'field-help', role: 'status' }, t('generateResult.assetUnlinked')) : null,
+      actions(detail?.job_id, href, { id: detail?.job_id, ...asset, url_path: path, media_type: mediaType }, linked),
+      !href || !linked ? refreshButton(refresh) : null,
     ),
   );
 }
@@ -170,14 +174,14 @@ async function loadSnapshot(jobId) {
   return result?.data || null;
 }
 
-export function startJobResultTracker(target, { jobId, mediaType, prompt = '', initial = null } = {}) {
+export function startJobResultTracker(target, { jobId, mediaType, prompt = '', initial = null, onTerminal } = {}) {
   if (!jobId || !target?.isConnected) return null;
   stopJobResultTracker(target);
   const scope = createRenderScope(target);
   const isSessionCurrent = captureSessionScope();
   let disposed = false, source = null, pending = null;
   let revision = 0, disconnected = false, refreshFailed = false, hasSnapshot = !!initial;
-  let pendingRevision = 0;
+  let pendingRevision = 0, notifiedTerminal = false;
   let detail = initial ? { ...initial, job_id: jobId, status: initial.status || 'queued' } : null;
   const isCurrent = () => !disposed && scope.isActive() && isSessionCurrent();
   const active = () => {
@@ -220,6 +224,10 @@ export function startJobResultTracker(target, { jobId, mediaType, prompt = '', i
     if (message) target.append(el('p', { class: 'field-help', role: refreshFailed ? 'alert' : 'status' }, message));
     if (refreshFailed && !target.querySelector('[data-job-refresh]')) target.append(refreshButton(refresh));
     updateControls();
+    if (!notifiedTerminal && TERMINAL_STATUSES.has(detail?.status)) {
+      notifiedTerminal = true;
+      onTerminal?.(detail);
+    }
   }
 
   function refresh() {

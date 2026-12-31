@@ -71,6 +71,24 @@ class RunAccessTest(RunFixture, unittest.TestCase):
         self.assertFalse(replay.created)
         self.assertEqual(replay.run["id"], admission.run["id"])
 
+    def test_business_receipt_on_resume_of_pre_upgrade_run_is_incomplete(self):
+        run_id = self.admit()
+        old = self.repo.claim(run_id)
+        self.repo.append_event(old, "tool_started", {"name": "propose_image", "call_id": "pre-upgrade"})
+        self.repo.pause(old)
+        lease = self.repo.claim(run_id)
+        self.repo.record_business_scope(lease, "read_or_propose")
+        self.repo.record_business_scope(lease, "read_or_propose")
+        for event in ("business_scope_recorded", "business_proposal_committed"):
+            with self.assertRaises(ValueError):
+                self.repo.append_event(lease, event, {})
+        self.repo.finish(lease, output={"engine": "native_tools"}, answer="旧运行继续")
+        snapshot = self.repo.snapshot(run_id, access=self.access["alice"])
+        receipt = snapshot["run"]["output"]["business_observation"]
+        self.assertIsNone(receipt["proposal_revision_count"])
+        self.assertFalse(receipt["receipts_complete"])
+        self.assertEqual(sum(e["event_type"] == "business_scope_recorded" for e in snapshot["events"]), 1)
+
     def test_queue_capacity_is_atomic_and_does_not_block_same_request_retry(self):
         key = uuid4().hex
         first = self.repo.admit(self.session, key, {}, access=self.access["alice"], max_pending=1)

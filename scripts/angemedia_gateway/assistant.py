@@ -5,27 +5,23 @@ import json
 import os
 import re
 import uuid
-from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import HTTPException
+import httpx
 
 from . import config as C
+from .services.prompt_constraints import MAX_MODEL_INPUT, clean_draft, for_plan
+from .services.prompt_enhancer import enhance_prompt, english_directions, CJK_RE
+from .model_routes import recommendation_catalog
 from .outbound_http import outbound_client
 from .providers.errors import BackendUnavailable
-from .providers.parsers import parse_size
-from .routing import (
-    MODEL_ALIASES,
-    build_route_response,
-    choose_default_size,
-    choose_image_model,
-    enhance_prompt_text,
-    infer_media_type,
-    infer_video_input_mode,
-)
-from .schemas import AssistantRequest, EnhanceRequest, RouteRequest
+from .schemas import AssistantRequest, EnhanceRequest
 from .repositories.assistant_plans import save_assistant_plan
 from .repositories.settings import get_config
+from .services.plan_selection import (NO_MODEL_HINT, explicit_selection, image_selection, matches_requested_references,
+                                      plan_media_type, reference_plan_payload)
+from .services.video_plan import video_plan_route
+from .services.image_plan_size import image_plan_size, image_size_options
 
 
 def assistant_enabled() -> bool:
@@ -38,6 +34,33 @@ def assistant_allow_paid() -> bool:
 
 def assistant_allow_agnes() -> bool:
     return get_config("ANGE_ASSISTANT_ALLOW_AGNES", os.getenv("ANGE_ASSISTANT_ALLOW_AGNES", "true")).lower() in {"1", "true", "yes", "on"}
+
+
+def assistant_model_options(media_type: str, req: AssistantRequest | None = None) -> list[dict[str, Any]]:
+    """Public recommendation evidence, not ranking, entitlement or a user selection."""
+    paid, agnes = assistant_allow_paid(), assistant_allow_agnes()
+    options = []
+    for kind in (("image", "video") if media_type == "auto" else (media_type,)):
+        for entry in recommendation_catalog(kind):
+            if (entry.provider == "openai_image" and not paid) or (entry.provider == "agnes_image" and not agnes):
+                continue
+            if "legacy" in entry.tags or (req is not None and not matches_requested_references(req, entry)):
+                continue
+            item = {"id": entry.id, "media_type": kind, "provider": entry.provider,
+                    "operations": [op for op, supported in entry.capabilities.items() if supported]}
+            if kind == "image" and req is not None:
+                try:
+                    size = image_size_options(entry, req)
+                except ValueError:
+                    size = None
+                if size:
+                    item["size_options"] = {"mode": size.mode,
+                                            "presets": [option.value for option in size.presets]}
+            if kind == "video":
+                item["parameters"] = {key: list(spec.enum_values) for key, spec in entry.param_specs.items()
+                                      if spec.enum_values}
+            options.append(item)
+    return options
 
 
 def load_assistant_system_prompt() -> str:
@@ -112,90 +135,45 @@ def parse_llm_json_content(content: str) -> dict[str, Any]:
 
 def sanitize_assistant_plan(plan: dict[str, Any], req: AssistantRequest) -> dict[str, Any]:
     plan = normalize_llm_plan(plan)
-    media_type = plan.get("media_type") if plan.get("media_type") in {"image", "video"} else infer_media_type(req.prompt, req.media_type)
+    media_type = plan_media_type(req, plan.get("media_type"))
     plan["media_type"] = media_type
     if media_type == "image":
         return _sanitize_image_plan(plan, req)
     return _sanitize_video_plan(plan, req)
 
 
-def _sanitize_image_plan(plan: dict[str, Any], req: AssistantRequest) -> dict[str, Any]:
-    model = plan.get("model") or choose_image_model(req.prompt)
-    normalized_model = model.lower() if isinstance(model, str) else None
-    target = MODEL_ALIASES.get(normalized_model) if normalized_model else None
-    if target and target.provider == "openai_image" and not assistant_allow_paid():
-        model = None
-        target = None
-    if target and target.provider == "agnes_image" and not assistant_allow_agnes():
-        model = None
-        target = None
-    if model and target is None:
-        model = None
-    plan["model"] = model
+def image_plan_selection(req: AssistantRequest, suggested: Any = NO_MODEL_HINT) -> dict[str, Any]:
+    return image_selection(req, suggested, allow_paid=assistant_allow_paid(), allow_agnes=assistant_allow_agnes())
 
-    size = str(plan.get("size") or req.size or choose_default_size(req.prompt, "image"))
-    try:
-        parse_size(size)
-    except Exception:
-        size = "1024x1024"
-    plan["size"] = size
+
+def _draft_fields(raw):
+    return {key: clean_draft(raw[key], limit=limit) for key, limit in
+            (("prompt", 32000), ("negative_prompt", 1000), ("size", 80), ("user_display_prompt_zh", 4000))
+            if isinstance(raw.get(key), str)}
+
+
+def _sanitize_image_plan(plan: dict[str, Any], req: AssistantRequest) -> dict[str, Any]:
+    route = image_plan_selection(req, plan.get("model", NO_MODEL_HINT))
+    # The planner can supply creative text, not target identity, execution flags or
+    # freeform claims about the chosen model, billing and account entitlements.
+    plan = _draft_fields(plan)
+    plan.update(media_type="image", **route)
+
+    plan["size"], size_warnings = image_plan_size(req, route, plan.get("size"))
+    plan["warnings"] = [*route.get("warnings", []), *size_warnings]
     plan["response_format"] = "url"
-    plan["prompt"] = str(plan.get("prompt") or req.prompt).strip()[:32000]
-    plan["prompt_changed"] = plan["prompt"] != req.prompt.strip()
-    plan.setdefault("assistant_message", "我已理解你的图片需求，并整理成可直接生成的画面计划。")
-    plan.setdefault("prompt_changes", ["补充主体和场景", "补充构图与光影", "加入画质与负面限制"] if plan["prompt_changed"] else ["保持原意，未强行改写"])
-    plan.setdefault("work_steps", [
-        "理解用户要生成图片",
-        "补充主体、场景、构图与画质要求",
-        "选择合适模型或交给默认链路",
-    ])
     return plan
 
 
 def _sanitize_video_plan(plan: dict[str, Any], req: AssistantRequest) -> dict[str, Any]:
-    plan["model"] = "agnes-video-2.5"
-    size = str(plan.get("size") or req.size or "720P").strip().upper()
-    if size not in {"720P", "1080P", "1K", "2K"}:
-        size = "720P"
-    plan["size"] = size
-
-    seconds = str(plan.get("seconds") or "5").strip()
-    if not seconds.isdigit() or not 4 <= int(seconds) <= 12:
-        seconds = "5"
-    plan["seconds"] = seconds
-
-    aspect_ratio = str(plan.get("aspect_ratio") or "16:9").strip()
-    if aspect_ratio not in {"21:9", "16:9", "4:3", "1:1", "3:4", "9:16"}:
-        aspect_ratio = "16:9"
-    plan["aspect_ratio"] = aspect_ratio
-
-    input_mode = plan.get("input_mode") or infer_video_input_mode(req.prompt, req.images)
-    plan["input_mode"] = input_mode
-    plan["mode"] = {
-        "t2v": "text",
-        "first_frame": "reference",
-        "first_last_frame": "keyframe",
-        "reference": "reference",
-    }.get(str(input_mode), "text")
-    plan["wait_for_completion"] = bool(req.wait_for_completion or plan.get("wait_for_completion", False))
-    plan["prompt"] = str(plan.get("prompt") or req.prompt).strip()[:32000]
-    plan["prompt_changed"] = plan["prompt"] != req.prompt.strip()
-    plan.setdefault("assistant_message", "我已理解你的视频需求，并整理成 Agnes Video 2.5 的镜头、运动和节奏计划。")
-    plan.setdefault("prompt_changes", ["补充镜头运动", "补充动作节奏", "补充画面连续性"] if plan["prompt_changed"] else ["保持原意，未强行改写"])
-    plan.setdefault("work_steps", [
-        "理解用户要生成视频",
-        "判断 text、keyframe 或 reference 输入模式",
-        "补充镜头、运动、节奏与画面连续性要求",
-    ])
+    route = video_plan_route(req, plan)
+    plan = _draft_fields(plan)
+    plan.pop("size", None)
+    plan.update(route)
+    plan["wait_for_completion"] = False
     if req.images:
-        if plan["mode"] == "keyframe":
-            plan["first_frame"] = req.images[0]
-            if len(req.images) > 1:
-                plan["last_frame"] = req.images[1]
-        else:
-            plan["images"] = list(req.images[:8])
-    for legacy_field in ("width", "height", "num_frames", "frame_rate"):
-        plan.pop(legacy_field, None)
+        # Recommendation-only; don't guess roles or truncate reference inputs in the saved plan.
+        plan["images"] = list(req.images)
     return plan
 
 
@@ -213,60 +191,109 @@ async def call_llm_for_plan(req: AssistantRequest) -> Optional[dict[str, Any]]:
     except ValueError:
         timeout, temperature = 60, 0.35
 
+    constraints = for_plan(req)
+    if constraints.blocked or constraints.literal_edit is not None:
+        return None
     user_payload = {
-        "prompt": req.prompt,
+        "prompt": constraints.brief,
+        "negative_prompt": constraints.negative,
         "media_type": req.media_type,
-        "images": req.images or [],
-        "image_roles": req.image_roles or [],
+        "language": req.language,
+        **reference_plan_payload(req),
+        "model_options": assistant_model_options(plan_media_type(req) if explicit_selection(req) else req.media_type, req),
         "size": req.size,
+        "selected_model": explicit_selection(req) or None,
         "allow_paid": assistant_allow_paid(),
         "allow_agnes": assistant_allow_agnes(),
     }
-    async with outbound_client(timeout=timeout) as client:
-        resp = await client.post(
-            f"{base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={
-                "model": model,
-                "temperature": temperature,
-                "response_format": {"type": "json_object"},
-                "messages": [
-                    {"role": "system", "content": load_assistant_system_prompt()},
-                    {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
-                ],
-            },
-        )
+    if constraints.original:
+        user_payload["current_prompt"] = constraints.original
+        # This is a literal aid, not a proof that other semantic changes
+        # were authorized. The same contract is enforced after the response.
+        if constraints.has_literals:
+            user_payload["artwork_copy"] = {"required": sorted(constraints.required_copy),
+                                             "retired": sorted(constraints.retired_copy)}
+    try:
+        async with outbound_client(timeout=timeout) as client:
+            resp = await client.post(
+                f"{base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={
+                    "model": model,
+                    "temperature": temperature,
+                    "response_format": {"type": "json_object"},
+                    "messages": [
+                        {"role": "system", "content": load_assistant_system_prompt()},
+                        {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+                    ],
+                },
+            )
+    except httpx.RequestError:
+        raise BackendUnavailable("Ange assistant upstream connection failed") from None
     if resp.status_code >= 400:
         raise BackendUnavailable(f"Ange assistant upstream request failed (HTTP {resp.status_code})")
     try:
         data = resp.json()
     except ValueError as exc:
         raise BackendUnavailable("Ange assistant upstream returned invalid JSON") from exc
-    content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
     try:
-        return parse_llm_json_content(content)
-    except Exception as exc:
-        raise BackendUnavailable("Ange assistant did not return a valid JSON plan") from exc
+        content = data["choices"][0]["message"]["content"]
+        if not isinstance(content, str):
+            raise ValueError("expected a text plan")
+        plan = normalize_llm_plan(parse_llm_json_content(content))
+        if (not isinstance(plan.get("prompt"), str) or not plan["prompt"].strip()) and not (
+                constraints.original and isinstance(plan.get("edits"), list)):
+            raise ValueError("missing draft")
+        return plan
+    except (IndexError, KeyError, TypeError, ValueError):
+        raise BackendUnavailable("Ange assistant did not return a valid JSON plan") from None
 
 
 async def build_assistant_plan(req: AssistantRequest) -> dict[str, Any]:
-    llm_plan = await call_llm_for_plan(req)
+    media_type = plan_media_type(req)
+    if media_type == "image" and explicit_selection(req):
+        image_plan_selection(req)  # Reject invalid choices before any external planner call or plan write.
+    constraints = for_plan(req)
+    llm_plan = None if constraints.blocked or constraints.literal_edit is not None else await call_llm_for_plan(req)
     llm_used = llm_plan is not None
     if llm_plan is None:
-        route_req = RouteRequest(prompt=req.prompt, media_type=req.media_type, images=req.images, requested_model=None, size=req.size)
-        route = build_route_response(route_req)
-        enhance = EnhanceRequest(prompt=req.prompt, media_type=route["media_type"])
-        enhanced_prompt, changed, notes = enhance_prompt_text(enhance)
-        llm_plan = {
-            **route,
-            "prompt": enhanced_prompt,
-            "enhanced": changed,
-            "assistant_mode": "rule_fallback",
-            "notes": notes,
-        }
+        route = video_plan_route(req) if media_type == "video" else {"media_type": "image"}
+        enhanced = enhance_prompt(EnhanceRequest(prompt=req.prompt, media_type=route["media_type"],
+                                  language=constraints.language, negative_prompt=constraints.negative))
+        llm_plan = {**route, "prompt": enhanced["model_prompt_en"], "negative_prompt": enhanced["negative_prompt"],
+                    "user_display_prompt_zh": enhanced["user_display_prompt_zh"]}
+    edits = llm_plan.get("edits") if llm_used else None
     plan = sanitize_assistant_plan(llm_plan, req)
-    plan["assistant_mode"] = "llm" if llm_used else str(plan.get("assistant_mode") or "rule_fallback")
+    candidate = plan.get("prompt", "")
+    if edits is not None:
+        # For local wording changes, use exact spans instead of letting the
+        # model's accompanying freeform draft discard untouched text.
+        candidate = constraints.patch_original(edits) or ""
+    raw_candidate = candidate
+    normalization_warnings = []
+    if llm_used and edits is None and not constraints.has_literals and CJK_RE.search(candidate) and not english_directions(candidate) and len(candidate) <= MAX_MODEL_INPUT:
+        enhanced = enhance_prompt(EnhanceRequest(prompt=candidate, media_type=plan["media_type"],
+                                                language=constraints.language))
+        candidate = enhanced["model_prompt_en"]
+        normalization_warnings = enhanced["warnings"]
+    patch_failed = edits is not None and not candidate
+    candidate, can_apply, codes = constraints.resolve(candidate, use_model=llm_used)
+    if patch_failed:
+        codes = ["edit"]
+    plan["prompt"] = candidate
+    plan["negative_prompt"] = constraints.negative_value(plan.get("negative_prompt"))
+    preview = plan.get("user_display_prompt_zh")
+    if (not can_apply or constraints.literal_edit is not None or edits is not None or
+            constraints.has_literals and (not preview or constraints.missing(preview))):
+        preview = candidate
+    plan["user_display_prompt_zh"] = preview or raw_candidate or candidate
+    plan["can_apply"] = can_apply
+    if llm_used and can_apply and preview and preview != candidate and not codes:
+        codes = ["review"]
+    plan["warnings"] = [*plan.get("warnings", []), *normalization_warnings, *map(constraints.notice, codes)]
+    plan["prompt_changed"] = can_apply and candidate != constraints.source
+    plan["assistant_mode"] = "llm" if llm_used and can_apply else "rule_fallback"
     plan_id = uuid.uuid4().hex
-    save_assistant_plan(plan_id, req.prompt, plan["media_type"], plan)
+    save_assistant_plan(plan_id, constraints.brief, plan["media_type"], plan)
     plan["plan_id"] = plan_id
     return plan

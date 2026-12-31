@@ -53,16 +53,24 @@ export function languageSwitch() {
     ));
   });
 
-  document.addEventListener('click', () => {
+  const root = el('div', { class: 'language-switch' }, trigger, menu);
+  const close = () => {
     menu.hidden = true;
     trigger.setAttribute('aria-expanded', 'false');
+  };
+  // The appearance menu also uses this capture boundary to ensure toolbar
+  // disclosures never overlap, including trigger clicks that stop bubbling.
+  document.addEventListener('click', event => {
+    if (!root.contains(event.target)) close();
+  }, { capture: true });
+  root.addEventListener('focusout', event => {
+    if (event.relatedTarget && !root.contains(event.relatedTarget)) close();
   });
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') {
-      menu.hidden = true;
-      trigger.setAttribute('aria-expanded', 'false');
-    }
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || menu.hidden) return;
+    const returnFocus = root.contains(document.activeElement);
+    close();
+    if (returnFocus) trigger.focus();
   });
-
-  return el('div', { class: 'language-switch' }, trigger, menu);
+  return root;
 }

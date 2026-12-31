@@ -126,16 +126,16 @@ class CatalogCapabilityTest(unittest.TestCase):
         )
         self.assertEqual(len(operation.refs), 1)
         ref = operation.refs[0]
-        self.assertEqual(ref.roles, ("input_image",))
-        self.assertEqual(ref.provider_field, "image")
+        self.assertEqual(ref.roles, ("input_image", "image", "reference_images"))
+        self.assertEqual(ref.provider_field, "images")
         self.assertEqual(ref.formats, ("url", "data_url"))
         self.assertEqual(ref.provider_format, "data_url")
         self.assertTrue(ref.required)
         self.assertEqual(ref.max_total, 1)
 
         projected = self.api_models["kolors"]["operations"]["image_to_image"]
-        self.assertEqual(projected["refs"][0]["roles"], ["input_image"])
-        self.assertEqual(projected["refs"][0]["provider_field"], "image")
+        self.assertEqual(projected["refs"][0]["roles"], ["input_image", "image", "reference_images"])
+        self.assertEqual(projected["refs"][0]["provider_field"], "images")
         self.assertEqual(projected["refs"][0]["max_count"], 1)
         self.assertEqual(projected["refs"][0]["formats"], ["url", "data_url"])
         self.assertEqual(projected["refs"][0]["provider_format"], "data_url")
@@ -155,7 +155,7 @@ class CatalogCapabilityTest(unittest.TestCase):
         self.assertNotIn("size", operation.params)
         self.assertEqual(set(operation.params), {"prompt", "negative_prompt", "seed", "steps"})
         ref = operation.refs[0]
-        self.assertEqual(ref.provider_field, "image")
+        self.assertEqual(ref.provider_field, "images")
         self.assertEqual(ref.max_total, 3)
         self.assertEqual(ref.provider_format, "data_url")
         self.assertTrue(ref.required)
@@ -248,7 +248,7 @@ class CatalogCapabilityTest(unittest.TestCase):
 
                 ref = model.operations["image_to_image"].refs[0]
                 self.assertEqual(ref.provider_field, "image")
-                self.assertEqual(ref.roles, ("images",))
+                self.assertEqual(ref.roles, ("image", "reference_images", "images"))
                 self.assertEqual(ref.formats, ("url", "data_url"))
                 self.assertEqual(ref.provider_format, "data_url")
                 self.assertEqual(ref.max_total, 4)

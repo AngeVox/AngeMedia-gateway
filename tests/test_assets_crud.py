@@ -519,12 +519,18 @@ class DeleteAssetTest(_AssetCrudTestBase):
             source="generated",
             size=100,
         )
-        def _always_reject(path_text: str, base_dir: Path) -> bool:
+        def _always_reject(path_text: str, base_dir: Path, *, raise_on_io_error: bool = False,
+                           expected_identity=None) -> bool:
+            self.assertTrue(raise_on_io_error)
             raise HTTPException(status_code=400, detail="拒绝删除目录外文件")
 
-        with patch("angemedia_gateway.repositories.assets.safe_unlink_under", side_effect=_always_reject):
-            with self.assertRaises(HTTPException):
+        with patch("angemedia_gateway.repositories.assets.safe_unlink_under", side_effect=_always_reject) as unlink:
+            with self.assertRaises(HTTPException) as error:
                 delete_asset("del-005")
+            unlink.assert_called_once_with(str(self.output_dir / "protected.png"), self.output_dir,
+                                           raise_on_io_error=True)
+        self.assertEqual(error.exception.status_code, 400)
+        self.assertEqual(error.exception.detail, "拒绝删除目录外文件")
         # DB 记录应保留
         self.assertIsNotNone(self._read_asset("del-005"))
 

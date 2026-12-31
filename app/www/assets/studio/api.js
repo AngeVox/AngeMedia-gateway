@@ -1,3 +1,4 @@
+import { safeSubmission, imageDiagnosticHint } from './lib/image-diagnostic.js';
 const BASE = '/v1';
 import { createSseParser } from './lib/assistant-sse.js';
 import { t } from './i18n.js';
@@ -71,6 +72,8 @@ function safeDetail(detail) {
     return {};
   }
   const safe = {};
+  const submission = safeSubmission(detail.submission);
+  if (submission) safe.submission = submission;
   ['message', 'code', 'error_category', 'human_hint', 'retryable', 'gateway_stage'].forEach((key) => {
     if (Object.prototype.hasOwnProperty.call(detail, key)) {
       safe[key] = detail[key];
@@ -84,6 +87,7 @@ function safeDetail(detail) {
       created_at: detail.existing_job.created_at,
     };
   }
+  if (submission) safe.human_hint = imageDiagnosticHint(safe);
   return safe;
 }
 
@@ -189,9 +193,9 @@ export const api = {
   },
   get: (path, options = {}) => request('GET', path, undefined, false, {}, options),
   // 仅供浏览器预览和下载；提交任务仍传递原始资产路径。
-  assetUrl: (path, { preview = false } = {}) => {
+  assetUrl: (path, { preview = false, thumbnail = false } = {}) => {
     if (!isLocalAssetPath(path)) return '';
-    const query = preview && /\.svg$/i.test(path) ? '?preview=true' : '';
+    const query = thumbnail ? '?thumbnail=true' : preview && /\.svg$/i.test(path) ? '?preview=true' : '';
     try { return nativeResourceUrl('/admin/media' + path + query); }
     catch (error) {
       if (error instanceof ApiError) return '';

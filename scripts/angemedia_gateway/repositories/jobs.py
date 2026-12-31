@@ -68,7 +68,7 @@ _JOB_COLUMNS = (
     "error_category,human_hint,retryable,gateway_stage,"
     "stage,payload_schema_version,priority,scheduled_at,next_retry_at,"
     "attempt_count,max_attempts,claim_token,claim_expires_at,worker_kind,"
-    "provider_status,cancel_requested_at,version,dedupe_scope"
+    "provider_status,cancel_requested_at,version,dedupe_scope,catalog_digest"
 )
 
 
@@ -114,6 +114,7 @@ def insert_job(
     version: int = 0,
     job_id: str | None = None,
     dedupe_scope: str = 'content',
+    catalog_digest: str | None = None,
 ) -> dict[str, Any]:
     if kind not in JOB_STAGES_BY_KIND:
         raise sqlite3.IntegrityError(f"invalid job kind: {kind}")
@@ -130,6 +131,11 @@ def insert_job(
         raise ValueError("request_hash must be a SHA-256 hex digest")
     if (request_hash is None) != (request_hash_version is None):
         raise ValueError("request_hash and request_hash_version must be provided together")
+    if catalog_digest is not None and not conn.execute(
+        "SELECT 1 FROM catalog_snapshots WHERE digest=?", (catalog_digest,)
+    ).fetchone():
+        from ..providers.catalog.snapshot import CatalogSnapshotUnavailable
+        raise CatalogSnapshotUnavailable("catalog_revision_missing")
     now = now_iso()
     identifier = job_id or uuid4().hex
     conn.execute(
@@ -138,8 +144,8 @@ def insert_job(
         "external_task_id,created_at,updated_at,started_at,completed_at,duration_ms,"
         "request_hash,request_hash_version,error_category,human_hint,retryable,gateway_stage,"
         "stage,payload_schema_version,priority,scheduled_at,next_retry_at,attempt_count,max_attempts,"
-        "claim_token,claim_expires_at,worker_kind,provider_status,cancel_requested_at,version,dedupe_scope"
-        ") VALUES(" + ",".join("?" for _ in range(36)) + ")",
+        "claim_token,claim_expires_at,worker_kind,provider_status,cancel_requested_at,version,dedupe_scope,catalog_digest"
+        ") VALUES(" + ",".join("?" for _ in range(37)) + ")",
         (
             identifier, kind, status, sanitize_error_text(provider, limit=256),
             sanitize_error_text(model, limit=256), sanitize_error_text(prompt, limit=8000),
@@ -152,16 +158,18 @@ def insert_job(
             int(payload_schema_version), int(priority), scheduled_at, next_retry_at,
             int(attempt_count), int(max_attempts), claim_token, claim_expires_at,
             sanitize_error_text(worker_kind, limit=128),
-            sanitize_error_text(provider_status, limit=128), cancel_requested_at, int(version), dedupe_scope,
+            sanitize_error_text(provider_status, limit=128), cancel_requested_at, int(version), dedupe_scope, catalog_digest,
         ),
     )
     return _job_from_connection(conn, identifier) or {}
 
 
-def create_job(**kwargs: Any) -> dict[str, Any]:
-    """Compatibility entrypoint for synchronous flows; failures are never swallowed."""
-    with closing(db_connect()) as conn:
+def create_job(*, conn: sqlite3.Connection | None = None, **kwargs: Any) -> dict[str, Any]:
+    """Compatibility entrypoint; join caller's transaction when provided."""
+    if conn is not None:
         return insert_job(conn, **kwargs)
+    with closing(db_connect()) as connection:
+        return insert_job(connection, **kwargs)
 
 
 def get_job(job_id: str, *, conn: sqlite3.Connection | None = None) -> dict[str, Any] | None:
@@ -234,6 +242,12 @@ def find_recent_job_by_request_hash(
     return dict(row) if row is not None else None
 
 
+def job_equality_filters(*, kind=None, status=None, provider=None, model=None):
+    pairs = [(column, value) for column, value in
+             (("kind", kind), ("status", status), ("provider", provider), ("model", model)) if value]
+    return [f"{column} = ?" for column, _ in pairs], [value for _, value in pairs]
+
+
 def list_jobs(
     *, kind: str | None = None, status: str | None = None,
     provider: str | None = None, model: str | None = None,
@@ -242,20 +256,7 @@ def list_jobs(
     limit = max(1, min(limit, 500))
     offset = max(0, offset)
     order_by = _jobs_order_by(sort)
-    conditions: list[str] = []
-    params: list[Any] = []
-    if kind:
-        conditions.append("kind = ?")
-        params.append(kind)
-    if status:
-        conditions.append("status = ?")
-        params.append(status)
-    if provider:
-        conditions.append("provider = ?")
-        params.append(provider)
-    if model:
-        conditions.append("model = ?")
-        params.append(model)
+    conditions, params = job_equality_filters(kind=kind, status=status, provider=provider, model=model)
     where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
     params.extend([limit, offset])
     with closing(db_connect()) as conn:
@@ -270,20 +271,7 @@ def count_jobs(
     *, kind: str | None = None, status: str | None = None,
     provider: str | None = None, model: str | None = None,
 ) -> int:
-    conditions: list[str] = []
-    params: list[Any] = []
-    if kind:
-        conditions.append("kind = ?")
-        params.append(kind)
-    if status:
-        conditions.append("status = ?")
-        params.append(status)
-    if provider:
-        conditions.append("provider = ?")
-        params.append(provider)
-    if model:
-        conditions.append("model = ?")
-        params.append(model)
+    conditions, params = job_equality_filters(kind=kind, status=status, provider=provider, model=model)
     where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
     with closing(db_connect()) as conn:
         row = conn.execute(f"SELECT COUNT(*) AS total FROM jobs{where}", params).fetchone()
@@ -292,7 +280,7 @@ def count_jobs(
 
 def cleanup_jobs(
     *,
-    job_ids: Iterable[str] | None = None,
+    job_ids: Iterable[str],
     before: str | None = None,
     statuses: Iterable[str] = TERMINAL_JOB_STATUSES,
     limit: int = 100,
@@ -306,10 +294,11 @@ def cleanup_jobs(
     placeholders = ",".join("?" for _ in status_values)
     conditions = [f"status IN ({placeholders})"]
     params: list[Any] = [*status_values]
-    if id_values:
-        id_placeholders = ",".join("?" for _ in id_values)
-        conditions.append(f"id IN ({id_placeholders})")
-        params.extend(id_values)
+    if not id_values:
+        raise ValueError("cleanup requires explicit job IDs")
+    id_placeholders = ",".join("?" for _ in id_values)
+    conditions.append(f"id IN ({id_placeholders})")
+    params.extend(id_values)
     if before:
         conditions.append("created_at < ?")
         params.append(before)
@@ -320,47 +309,52 @@ def cleanup_jobs(
             (*params, limit),
         ).fetchall()
         selected_ids = [str(row["id"]) for row in rows]
-        if not selected_ids:
-            return {
-                "deleted_jobs": 0,
-                "deleted_events": 0,
-                "deleted_attempts": 0,
-                "deleted_dispatches": 0,
-                "unlinked_assets": 0,
-                "unlinked_generations": 0,
-            }
-        selected_placeholders = ",".join("?" for _ in selected_ids)
-        unlinked_assets = conn.execute(
-            f"UPDATE assets SET job_id = NULL WHERE job_id IN ({selected_placeholders})",
-            selected_ids,
-        ).rowcount
-        unlinked_generations = conn.execute(
-            f"UPDATE generations SET job_id = NULL WHERE job_id IN ({selected_placeholders})",
-            selected_ids,
-        ).rowcount
-        deleted_events = conn.execute(
-            f"DELETE FROM job_events WHERE job_id IN ({selected_placeholders})",
-            selected_ids,
-        ).rowcount
-        deleted_attempts = conn.execute(
-            f"DELETE FROM job_attempts WHERE job_id IN ({selected_placeholders})",
-            selected_ids,
-        ).rowcount
-        deleted_dispatches = conn.execute(
-            f"DELETE FROM job_dispatches WHERE job_id IN ({selected_placeholders})",
-            selected_ids,
-        ).rowcount
-        deleted_jobs = conn.execute(
-            f"DELETE FROM jobs WHERE id IN ({selected_placeholders})",
-            selected_ids,
-        ).rowcount
+        return delete_job_records(conn, selected_ids)
+
+
+def delete_job_records(conn, selected_ids: list[str]) -> dict[str, int]:
+    """Apply the exact record-only set within the caller's write transaction."""
+    if not selected_ids:
+        return {
+            "deleted_jobs": 0,
+            "deleted_events": 0,
+            "deleted_attempts": 0,
+            "deleted_dispatches": 0,
+            "unlinked_assets": 0,
+            "unlinked_generations": 0,
+        }
+    selected_placeholders = ",".join("?" for _ in selected_ids)
+    unlinked_assets = conn.execute(
+        f"UPDATE assets SET job_id = NULL WHERE job_id IN ({selected_placeholders})",
+        selected_ids,
+    ).rowcount
+    unlinked_generations = conn.execute(
+        f"UPDATE generations SET job_id = NULL WHERE job_id IN ({selected_placeholders})",
+        selected_ids,
+    ).rowcount
+    deleted_events = conn.execute(
+        f"DELETE FROM job_events WHERE job_id IN ({selected_placeholders})",
+        selected_ids,
+    ).rowcount
+    deleted_attempts = conn.execute(
+        f"DELETE FROM job_attempts WHERE job_id IN ({selected_placeholders})",
+        selected_ids,
+    ).rowcount
+    deleted_dispatches = conn.execute(
+        f"DELETE FROM job_dispatches WHERE job_id IN ({selected_placeholders})",
+        selected_ids,
+    ).rowcount
+    deleted_jobs = conn.execute(
+        f"DELETE FROM jobs WHERE id IN ({selected_placeholders})",
+        selected_ids,
+    ).rowcount
     return {
-        "deleted_jobs": int(deleted_jobs),
-        "deleted_events": int(deleted_events),
-        "deleted_attempts": int(deleted_attempts),
-        "deleted_dispatches": int(deleted_dispatches),
-        "unlinked_assets": int(unlinked_assets),
-        "unlinked_generations": int(unlinked_generations),
+    "deleted_jobs": int(deleted_jobs),
+    "deleted_events": int(deleted_events),
+    "deleted_attempts": int(deleted_attempts),
+    "deleted_dispatches": int(deleted_dispatches),
+    "unlinked_assets": int(unlinked_assets),
+    "unlinked_generations": int(unlinked_generations),
     }
 
 
@@ -416,17 +410,18 @@ def claim_job_attempt(
     model: str | None,
     started_at: str,
     allow_running: bool = False,
+    claim_expires_at: str | None = None,
 ) -> dict[str, Any] | None:
     """CAS one stage to running as part of attempt creation."""
     allowed_status = "status IN ('queued','running')" if allow_running else "status='queued'"
     cursor = conn.execute(
         "UPDATE jobs SET status='running',provider=?,model=?,started_at=COALESCE(started_at,?),"
-        "attempt_count=MAX(attempt_count,?),worker_kind=?,updated_at=?,version=version+1 "
+        "attempt_count=MAX(attempt_count,?),worker_kind=?,claim_expires_at=COALESCE(?,claim_expires_at),updated_at=?,version=version+1 "
         f"WHERE id=? AND version=? AND stage=? AND {allowed_status}",
         (
             sanitize_error_text(provider, limit=256), sanitize_error_text(model, limit=256),
             started_at, int(attempt_count), sanitize_error_text(worker_kind, limit=128),
-            now_iso(), job_id, int(expected_version), stage,
+            claim_expires_at, now_iso(), job_id, int(expected_version), stage,
         ),
     )
     if cursor.rowcount != 1:
@@ -441,8 +436,13 @@ def transition_job(
     status: str,
     stage: str | None = None,
     event_type: str = "status_changed",
+    conn: sqlite3.Connection | None = None,
     **fields: Any,
 ) -> dict[str, Any]:
+    if conn is not None:
+        return transition_job_in_connection(
+            conn, job_id, expected_version=expected_version, status=status, stage=stage, event_type=event_type, **fields,
+        )
     with db_transaction(immediate=True) as conn:
         return transition_job_in_connection(
             conn,

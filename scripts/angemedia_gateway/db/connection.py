@@ -60,5 +60,7 @@ def db_transaction(immediate: bool = False, *, path: Path | None = None):
             yield conn
             conn.execute("COMMIT")
         except Exception:
-            conn.execute("ROLLBACK")
+            # SQLite may already roll back an interrupted modifying statement.
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise

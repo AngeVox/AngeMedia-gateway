@@ -1,4 +1,5 @@
 import { t } from '../i18n.js';
+import { businessObservationKey, businessObservationText, isRejectedBusinessKey } from './assistant-business-observation.js';
 
 export function runText(key) {
   const translationKey = 'assistant.run.' + key;
@@ -28,6 +29,13 @@ export function runSummary(state) {
     const latest = [...(state.events || [])].reverse().find((event) => ['tool_started', 'tool_finished'].includes(event.event_type));
     if (latest?.event_type === 'tool_started') return runEventText(latest);
   }
-  if (state.run) return state.run.output?.error_code ? runText(state.run.output.error_code) : runText(state.run.status);
+  if (state.run) {
+    if (state.run.output?.error_code) return runText(state.run.output.error_code);
+    const observation = state.run.output?.business_observation;
+    if (state.run.status === 'succeeded' && isRejectedBusinessKey(businessObservationKey(observation))) {
+      return businessObservationText(observation);
+    }
+    return runText(state.run.status);
+  }
   return runText(state.runtime.can_submit ? 'ready' : state.runtime.state);
 }

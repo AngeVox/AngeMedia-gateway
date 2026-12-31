@@ -6,7 +6,7 @@ import { sizeOptionsForModel, supportsCustomSize } from './operation-capabilitie
 function imageSizeOptions(model) {
   return sizeOptionsForModel(model).map((option) => option.value === 'auto'
     ? { ...option, label: t('generateImage.paramAuto') }
-    : option);
+    : option.value === 'custom' ? { ...option, label: t('generateImage.customSize') } : option);
 }
 
 export function syncSizeFields(sizeSelect, customSizeInput, customSizeField, model = null) {

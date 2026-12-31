@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import copy
+import base64
+import io
+from PIL import Image
 import os
 import shutil
 import sys
@@ -36,15 +39,19 @@ from angemedia_gateway.state import (  # noqa: E402
     ensure_default_admin_user,
     init_db,
     list_jobs,
+    get_job,
 )
 
 
 REQUEST_HASH_VERSION = 1
 # 这里只验证通用去重，真实供应商的能力校验由对应合同测试覆盖。
 IMAGE_CHAIN = [RouteTarget(provider="fixture_image", model="fixture-model")]
+_fixture_png=io.BytesIO()
+Image.new('RGB',(5,5),color='blue').save(_fixture_png,format='PNG')
+IMAGE_BYTES=_fixture_png.getvalue()
 IMAGE_SUCCESS = {
     "created": 1717500000,
-    "data": [{"url": "http://testserver/generated/dedupe.png", "revised_prompt": "dedupe cat"}],
+    "data": [{"b64_json":base64.b64encode(IMAGE_BYTES).decode("ascii"), "revised_prompt": "dedupe cat"}],
 }
 
 
@@ -209,7 +216,7 @@ class ImageDedupeAdmissionApiTest(_DedupeAdmissionApiTestBase):
         for status in ("succeeded", "failed", "canceled"):
             with self.subTest(status=status):
                 payload = {"prompt": f"terminal image {status}", "model": "agnes-image", "seed": 79}
-                self._existing_image_job(status=status, payload=payload)
+                existing=self._existing_image_job(status=status, payload=payload)
                 provider = CountingImageProvider()
 
                 resp = self._post_image(payload, provider)
@@ -217,6 +224,12 @@ class ImageDedupeAdmissionApiTest(_DedupeAdmissionApiTestBase):
                 self.assertEqual(resp.status_code, 200, resp.text)
                 self.assertEqual(provider.calls, 1)
                 self.assertIn("job_id", resp.json())
+                new_job=resp.json()["job_id"]
+                self.assertNotEqual(new_job,existing["id"])
+                self.assertEqual(get_job(new_job)["status"],"succeeded")
+                self.assertEqual(get_job(existing["id"])["status"],status)
+                delivery=resp.json()["data"][0]
+                self.assertEqual(Path(delivery["local_path"]).read_bytes(),IMAGE_BYTES)
 
     def test_null_hash_image_request_fails_open(self) -> None:
         payload = {
@@ -224,7 +237,7 @@ class ImageDedupeAdmissionApiTest(_DedupeAdmissionApiTestBase):
             "model": "agnes-image",
             "image": "https://example.com/ref.png?token=secret",
         }
-        self._existing_image_job(status="running", payload=payload, request_hash=None)
+        existing=self._existing_image_job(status="running", payload=payload, request_hash=None)
         provider = CountingImageProvider()
 
         resp = self._post_image(payload, provider)
@@ -232,6 +245,13 @@ class ImageDedupeAdmissionApiTest(_DedupeAdmissionApiTestBase):
         self.assertEqual(resp.status_code, 200, resp.text)
         self.assertEqual(provider.calls, 1)
         self.assertEqual(self._count_jobs(), 2)
+        new_job=get_job(resp.json()["job_id"])
+        self.assertNotEqual(new_job["id"],existing["id"])
+        self.assertIsNone(new_job["request_hash"])
+        self.assertIsNone(new_job["request_hash_version"])
+        self.assertEqual(new_job["status"],"succeeded")
+        self.assertEqual(get_job(existing["id"])["status"],"running")
+        self.assertEqual(Path(resp.json()["data"][0]["local_path"]).read_bytes(),IMAGE_BYTES)
 
 
 

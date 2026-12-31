@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..providers.catalog.loader import CatalogValidationError, load_provider_catalog
+from ..providers.catalog.errors import CatalogValidationError
+from ..providers.catalog.snapshot import get_catalog
 from ..providers.transport_config import resolve_saved_provider_transport
 from ..providers.transport_policy import DIRECT, EXPLICIT_PROXY, validate_explicit_proxy_url
 from ..repositories.settings import get_custom_provider
@@ -80,7 +81,7 @@ class ProviderTransportConfigService:
             return
         value = str(provider_id or "").strip().lower()
         try:
-            catalog = load_provider_catalog()
+            catalog = get_catalog()
         except CatalogValidationError as exc:
             raise ProviderTransportConfigError(500, "Provider catalog is invalid.") from exc
         if value in catalog.providers_by_id:

@@ -14,7 +14,7 @@ import angemedia_gateway.config as C
 from angemedia_gateway.db.connection import db_connect
 from angemedia_gateway.media_execution_scope import current_execution_scope
 from angemedia_gateway.providers.catalog.loader import load_provider_catalog
-from angemedia_gateway.providers.errors import BackendUnavailable
+from angemedia_gateway.providers.errors import BackendUnavailable, RateLimited
 from angemedia_gateway.repositories.assets import list_assets
 from angemedia_gateway.repositories.provider_runtime_config import update_provider_runtime_config
 from angemedia_gateway.repositories.settings import set_config, upsert_custom_provider, update_custom_provider_details
@@ -69,7 +69,7 @@ class ActionExecutionTest(ActionWorkerFixture, unittest.TestCase):
         model = next(item for item in catalog.models if item.id == 'kolors')
         modified = replace(model, capabilities={**model.capabilities, 'image_edit': not model.capabilities.get('image_edit', False)})
         changed = replace(catalog, models=tuple(modified if item.id == model.id else item for item in catalog.models))
-        with patch('angemedia_gateway.services.assistant_action_policy.load_provider_catalog', return_value=changed):
+        with patch('angemedia_gateway.services.assistant_action_policy.get_catalog', return_value=changed):
             self.assert_rejected(self.image_runtime(), job)
         self.assertEqual(self.calls, [])
 
@@ -157,7 +157,7 @@ class ActionExecutionTest(ActionWorkerFixture, unittest.TestCase):
         async def first(request, target):
             seen.append('first')
             if revoke: set_config('ANGE_ASSISTANT_ALLOW_PAID', 'false')
-            raise BackendUnavailable('fixture unavailable')
+            raise RateLimited('fixture explicit rejection')
         async def second(request, target):
             seen.append('second'); return 'fallback-modelscope-task'
         async def poll(task_id):

@@ -116,8 +116,8 @@ def validate_gateway_image_reference(value: str | None) -> str:
     if Path(parts[-1]).suffix.lower() not in _ALLOWED_EXTENSIONS:
         raise UnsafeImageReference("reference image must be a supported image")
     if text.startswith("/generated/"):
-        from .repositories.image_layers import generated_file_visible
-        if not generated_file_visible(root.resolve().joinpath(*parts)):
+        from .services.generated_visibility import generated_path_readable
+        if not generated_path_readable(root.resolve(), parts):
             raise UnsafeImageReference("reference image is not available")
     return text
 
@@ -161,13 +161,20 @@ def local_asset_to_data_url(gateway_path: str | None) -> str | None:
             return None
         root = base_dir.resolve()
         if gateway_path.strip().startswith("/generated/"):
-            from .repositories.image_layers import generated_file_visible
-            if not generated_file_visible(root.joinpath(*parts)):
+            from .services.generated_visibility import generated_path_readable
+            if not generated_path_readable(root, parts):
                 return None
         with storage_directory(root, parts[:-1]) as folder, folder.read(parts[-1]) as file_handle:
             size = os.fstat(file_handle.fileno()).st_size
             if not 0 < size <= REFERENCE_IMAGE_MAX_BYTES:
                 return None
+            if gateway_path.strip().startswith("/generated/"):
+                from .services.image_delivery import verify_owned_image_stream
+                from .image_validation import InvalidGeneratedImage
+                try:
+                    verify_owned_image_stream(file_handle, parts[-1])
+                except InvalidGeneratedImage:
+                    return None
             content = file_handle.read(REFERENCE_IMAGE_MAX_BYTES + 1)
     except (OSError, ValueError):
         return None

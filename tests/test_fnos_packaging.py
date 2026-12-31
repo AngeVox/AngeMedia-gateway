@@ -3,8 +3,17 @@ from __future__ import annotations
 
 import configparser
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
 import re
+import shutil
+import socket
+import sys
+import subprocess
+import time
+import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -50,6 +59,12 @@ class FnosPackagingContractTest(unittest.TestCase):
         self.assertRegex(text, r"(?m)^desc\s*=\s*\$\{common\.desc\}\s*$")
         self.assertRegex(text, r"(?m)^changelog\s*=\s*\$\{common\.changelog\}\s*$")
         self.assertNotRegex(text, r"(?m)^checksum\s*=")
+        # A custom port must be the same for preflight, the desktop shortcut and the server.
+        desktop = json.loads((PKG / "app/ui/config").read_text())[".url"]["AngeMedia.Application"]
+        fields = {k.strip(): v.strip() for k, v in (line.split("=", 1) for line in text.splitlines() if "=" in line)}
+        self.assertEqual(fields["service_port"], desktop["port"])
+        self.assertEqual(fields["checkport"], "true")
+        self.assertGreaterEqual(tuple(map(int, fields["os_min_version"].split("."))), (1, 2, 1200))
 
     def test_wizard_json_and_locale_placeholder_contract(self) -> None:
         wizard_files = tuple(PKG.joinpath("wizard", name) for name in ("install", "config", "upgrade", "uninstall"))
@@ -152,6 +167,193 @@ class FnosPackagingContractTest(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, upgrade_wizard)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "fnOS process lifecycle requires Linux")
+    def test_start_rejects_a_live_api_process_that_never_listens(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, socket.socket() as reserved:
+            root = Path(directory)
+            # Reserve a local port without listening; the probe cannot reach another service.
+            reserved.bind(("127.0.0.1", 0))
+            for folder in ("app", "etc", "var/venv/bin", "tmp"):
+                (root / folder).mkdir(parents=True)
+            (root / "app/server").symlink_to(ROOT, target_is_directory=True)
+            (root / "etc/angemedia.env").write_text(
+                f"QUEUE_BACKEND=local\nPROXY_PORT={reserved.getsockname()[1]}\n")
+            py = root / "var/venv/bin/python"
+            py.write_text('#!/bin/bash\nif [[ "$2" == "angemedia_gateway.cli.fnos_ready" ]]; then '
+                          'exec "$FIXTURE_PYTHON" "$@"; fi\nexec sleep 3\n')
+            py.chmod(0o755)
+            env = dict(os.environ, TRIM_APPDEST=str(root / "app"), TRIM_PKGETC=str(root / "etc"),
+                       TRIM_PKGVAR=str(root / "var"), TRIM_PKGTMP=str(root / "tmp"),
+                       TRIM_TEMP_LOGFILE=str(root / "diagnostic"), FIXTURE_PYTHON=sys.executable)
+            result = subprocess.run(["bash", str(PKG / "cmd/main"), "start"],
+                                    env=env, capture_output=True, timeout=45)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not ready", (root / "diagnostic").read_text())
+            self.assertEqual(list((root / "var/run").glob("*.pid")), [])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "fnOS listener ownership requires Linux")
+    def test_fnOS_probe_rejects_another_process_health_response(self) -> None:
+        py = (ROOT / "scripts/angemedia_gateway/cli/fnos_ready.py").resolve()
+
+        class HealthyHTTP(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"status":"ok"}')
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), HealthyHTTP) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def probe(pid: int) -> int:
+                    return subprocess.run([sys.executable, str(py), str(server.server_port), str(pid), "--once"],
+                                          capture_output=True, timeout=5).returncode
+                # The process running this test really owns the healthy listener.
+                self.assertEqual(probe(os.getpid()), 0)
+                # Another live process (same user) and an exited one must fail.
+                with subprocess.Popen(["sleep", "15"]) as other:
+                    try:
+                        self.assertNotEqual(probe(other.pid), 0)
+                    finally:
+                        other.terminate()
+                        other.wait()
+                    self.assertNotEqual(probe(other.pid), 0)
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "fnOS lifecycle requires Linux")
+    def test_fnOS_launch_denial_precedes_exec_and_can_retry(self) -> None:
+        source = ROOT / "scripts/fnos/processes.sh"
+        script = r"""
+set -eu
+source "$1"
+RUN_DIR="$2"; LOG_DIR="$2"; TRIM_TEMP_LOGFILE="$2/error"
+PYTHON=/usr/bin/python3
+role="$3"; fault="$4"
+declare -A started=()
+lock_lifecycle
+if [[ "$role" != api ]]; then
+  start_one api sleep 30
+  old_api="$(owned_pid api)"
+  started=()
+fi
+eval "$(declare -f process_id | sed '1s/^process_id /real_process_id /')"
+if [[ "$role" != api ]]; then
+  # A transient failure reading an already running instance must neither
+  # produce a second service nor remove the record needed for later recovery.
+  process_id() { if [[ "$1" == "$old_api" ]]; then return 1; fi; real_process_id "$@"; }
+  old_record="$(cat "$RUN_DIR/api.pid")"
+  if start_one api sleep 30 || stop_one api; then exit 9; fi
+  [[ "$(cat "$RUN_DIR/api.pid")" == "$old_record" ]]
+fi
+process_id() {
+  if [[ "$fault" == identity && ! -e "$RUN_DIR/injected" && "${name:-}" == "$role" ]]; then
+    touch "$RUN_DIR/injected"
+    return 1
+  fi
+  real_process_id "$@"
+}
+mv() {
+  if [[ "$fault" == record && ! -e "$RUN_DIR/injected" && "${*: -1}" == "$RUN_DIR/$role.pid" ]]; then
+    touch "$RUN_DIR/injected"
+    return 1
+  fi
+  command mv "$@"
+}
+producer=(bash -c 'printf "executed\n" >> "$1"; exec sleep 30' bash "$RUN_DIR/executed")
+if start_one "$role" "${producer[@]}"; then exit 9; fi
+rollback_start
+[[ -e "$RUN_DIR/injected" && ! -e "$RUN_DIR/executed" && ! -e "$RUN_DIR/$role.pid" ]]
+if [[ "$role" != api ]]; then [[ "$(owned_pid api)" == "$old_api" ]]; fi
+# Retry after this one-time failure. Each service must execute exactly once.
+start_one "$role" "${producer[@]}"
+[[ "$(wc -l < "$RUN_DIR/executed")" -eq 1 ]]
+stop_one "$role"
+if [[ "$role" != api ]]; then
+  [[ "$(owned_pid api)" == "$old_api" ]]
+  stop_one api
+fi
+"""
+        for role in ("api", "dispatcher", "worker"):
+            for fault in ("identity", "record"):
+                with self.subTest(role=role, fault=fault), tempfile.TemporaryDirectory() as directory:
+                    subprocess.run(["bash", "-c", script, "probe", str(source), directory, role, fault],
+                                   capture_output=True, check=True, timeout=45)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "fnOS lifecycle requires Linux")
+    def test_fnOS_child_does_not_exec_if_parent_exits_before_permission(self) -> None:
+        source = ROOT / "scripts/fnos/processes.sh"
+        parent_script = r"""
+set -eu
+source "$1"
+RUN_DIR="$2"; LOG_DIR="$2"; TRIM_TEMP_LOGFILE="$2/error"
+PYTHON=/usr/bin/python3
+declare -A started=()
+lock_lifecycle
+mkfifo "$RUN_DIR/pause"; exec {pause_fd}<>"$RUN_DIR/pause"
+eval "$(declare -f write_pid_record | sed '1s/^write_pid_record /real_write_pid_record /')"
+write_pid_record() {
+  real_write_pid_record "$@" || return 1
+  printf '%s\n' "$2" > "$RUN_DIR/registered"
+  read -r -t 30 -u "$pause_fd" unused
+}
+start_one api bash -c 'printf "executed\n" >> "$1"; exec sleep 30' bash "$RUN_DIR/executed"
+"""
+        recovery_script = r"""
+set -eu
+source "$1"
+RUN_DIR="$2"; LOG_DIR="$2"; TRIM_TEMP_LOGFILE="$2/error"
+PYTHON=/usr/bin/python3
+declare -A started=()
+lock_lifecycle
+start_one api bash -c 'printf "executed\n" >> "$1"; exec sleep 30' bash "$RUN_DIR/executed"
+[[ "$(wc -l < "$RUN_DIR/executed")" -eq 1 ]]
+rollback_start
+[[ ! -e "$RUN_DIR/api.pid" ]]
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parent = subprocess.Popen(["bash", "-c", parent_script, "probe", str(source), directory])
+            try:
+                deadline = time.monotonic() + 6
+                while not (root / "registered").is_file() and parent.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.025)
+                self.assertTrue((root / "registered").is_file())
+                recorded_pid = int((root / "api.pid").read_text().splitlines()[0])
+                # Registration exists, but a gated child is not a ready role.
+                owned = subprocess.run(["bash", "-c",
+                                        'source "$1"; RUN_DIR="$2"; owned_pid api',
+                                        "probe", str(source), directory],
+                                       capture_output=True, timeout=3)
+                self.assertEqual(owned.returncode, 2)
+                parent.kill()
+                parent.wait(timeout=3)
+                # The gated child must not inherit the lock, even if the parent dies.
+                subprocess.run(["flock", "-w", "2", str(root / "lifecycle.lock"), "true"],
+                               check=True, timeout=3)
+                deadline = time.monotonic() + 13
+                while time.monotonic() < deadline:
+                    try:
+                        state = Path(f"/proc/{recorded_pid}/stat").read_text().rsplit(") ", 1)[-1].split()[0]
+                    except FileNotFoundError:
+                        break
+                    if state in ("Z", "X"):
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail("the gated child did not terminate after parent exit")
+                self.assertFalse((root / "executed").exists())
+                subprocess.run(["bash", "-c", recovery_script, "probe", str(source), directory],
+                               check=True, timeout=15, capture_output=True)
+            finally:
+                if parent.poll() is None:
+                    parent.kill()
+                    parent.wait(timeout=3)
+
     def test_wheel_checksum_manifest_is_complete_and_unique(self) -> None:
         lines = [
             line.strip()
@@ -170,6 +372,45 @@ class FnosPackagingContractTest(unittest.TestCase):
             self.assertTrue(filename.endswith(".whl"))
             self.assertNotIn(filename, filenames)
             filenames.add(filename)
+
+    def test_config_callback_preserves_custom_media_origin_and_migrates_only_the_package_default(self) -> None:
+        bash = shutil.which("bash")
+        if os.name == "nt":
+            git = shutil.which("git")
+            bash = Path(git).resolve().parents[1] / "bin/bash.exe" if git else None
+        if not bash or not Path(bash).is_file():
+            self.skipTest("requires Bash to exercise the native package callback")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for folder in ("etc", "var/venv/bin", "app/server/scripts/angemedia_gateway/cli"):
+                (root / folder).mkdir(parents=True)
+            shutil.copyfile(PKG / "cmd/config_callback", root / "config_callback")
+            (root / "app/server/scripts/angemedia_gateway/cli/reset_admin.py").touch()
+            # Isolate the credential-reset dependency; test the actual configuration writer.
+            py = root / "var/venv/bin/python"
+            py.write_bytes(b'#!/bin/bash\ncat >/dev/null\n')
+            py.chmod(0o700)
+            env = dict(os.environ, TRIM_APPDEST="app", TRIM_PKGVAR="var", TRIM_PKGETC="etc",
+                       TRIM_TEMP_LOGFILE="callback.log", wizard_http_port="9123",
+                       PUBLIC_BASE_URL="https://ambient.example.test", PROXY_PORT="3000",
+                       wizard_admin_username="user", wizard_admin_password="test-fixture")
+            for before, after in (
+                (None, "http://127.0.0.1:9123"),
+                ("http://127.0.0.1:9010", "http://127.0.0.1:9123"),
+                ("https://media.example.test:9443/private/v1", "https://media.example.test:9443/private/v1"),
+                ("http://127.0.0.1:9010/files", "http://127.0.0.1:9010/files"),
+                ("http://127.0.0.1:8700", "http://127.0.0.1:8700"),
+            ):
+                with self.subTest(before=before):
+                    file = root / "etc/angemedia.env"
+                    initial = "PROXY_PORT=9010\nGATEWAY_API_KEY=fixture\n"
+                    file.write_bytes((initial + (f"PUBLIC_BASE_URL={before}\n" if before else "")).encode())
+                    subprocess.run([bash, "config_callback"], cwd=root, env=env, check=True, capture_output=True)
+                    lines = file.read_text().splitlines()
+                    self.assertEqual([line for line in lines if line.startswith("PUBLIC_BASE_URL=")],
+                                     [f"PUBLIC_BASE_URL={after}"])
+                    self.assertIn("PROXY_PORT=9123", lines)
+                    self.assertIn("GATEWAY_API_KEY=fixture", lines)
 
     def test_copy_tree_filters_generated_python_cache(self) -> None:
         import importlib.util
@@ -217,10 +458,10 @@ class FnosPackagingContractTest(unittest.TestCase):
 
     def test_committed_package_files_match_reviewed_hashes(self) -> None:
         expected = {
-            "cmd/install_callback": "67d059aa935220c36697fd885e7f0f49b883ababa479fb7084f1ba14dd21424a",
-            "cmd/upgrade_callback": "caa9b352d2ccd285f464f070f5ca44fb33ae77d0d846ae462011ca65a6e857d7",
-            "cmd/config_callback": "9bdb38a7b12092f3a1fb56cc2525867f1a9cf7629f9b67f489c8d406555cb3e0",
-            "cmd/main": "10365ae3b9e7d87463198a779228cbea41ad6b7474879e49b1f43a3bea501d8a",
+            "cmd/install_callback": "1d434a9741631596c3b347a680a1a4ccb2473b12fcbed35c8cd41080ae81e73a",
+            "cmd/upgrade_callback": "476a2d517711dc2b9cd36954c4ef2fb0bf3a17bfdb5f78bbe37f0389e22d6d91",
+            "cmd/config_callback": "37ec7b28462bbd0ac61661e5cf855f5cf0f113f48a3764e1a8c51f7e0fc86847",
+            "cmd/main": "f918bb18fdf58242e6e4f7a6833a1442d77ec44930c79ee986a1003e3044e6ea",
         }
         for relative, wanted in expected.items():
             actual = hashlib.sha256((PKG / relative).read_bytes()).hexdigest()

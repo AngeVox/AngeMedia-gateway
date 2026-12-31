@@ -8,6 +8,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 from uuid import uuid4
 
+from ..db.connection import db_transaction
+from .job_catalog import resume_catalog_holds
+from .video_submit_recovery import recover_video_submissions
+from .worker_claim import WorkerClaimBusy
 from ..job_sanitizer import sanitize_error_text
 from ..queue.messages import EXECUTABLE_STAGES, InvalidQueueMessage, JobStageMessage
 from ..repositories.job_dispatches import (
@@ -51,17 +55,21 @@ class JobDispatcher:
 
     def dispatch_once(self) -> DispatchBatchResult:
         now = self._now()
+        resume_catalog_holds(limit=self.batch_size, now=now.isoformat())
         claim_token = uuid4().hex
         lease_expires = now + timedelta(seconds=self.lease_seconds)
-        dispatches = claim_pending_dispatches(
-            claim_token=claim_token,
-            claim_expires_at=lease_expires.isoformat(),
-            limit=self.batch_size,
-            now=now.isoformat(),
-        )
+        with db_transaction(immediate=True) as conn:
+            recover_video_submissions(conn, now=now.isoformat(), limit=self.batch_size)
+            dispatches = claim_pending_dispatches(
+                claim_token=claim_token,
+                claim_expires_at=lease_expires.isoformat(),
+                limit=self.batch_size,
+                now=now.isoformat(), conn=conn,
+            )
         published = retried = failed = 0
         for dispatch in dispatches:
             broker_message_id: str | None = None
+            publish_started = False
             try:
                 message = self._message_from_dispatch(dispatch)
                 append_job_event(
@@ -74,6 +82,7 @@ class JobDispatcher:
                     },
                     stage=message.stage,
                 )
+                publish_started = True
                 broker_message_id = self.queue_backend.publish(
                     topic=str(dispatch["topic"]),
                     message=message,
@@ -124,6 +133,7 @@ class JobDispatcher:
                         error_message=safe_error,
                         available_at=retry_at.isoformat(),
                         terminal=terminal,
+                        preclaim_exhausted=terminal and (not publish_started or isinstance(exc, WorkerClaimBusy)),
                     )
                     append_job_event(
                         dispatch["job_id"],

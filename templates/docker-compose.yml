@@ -1,6 +1,6 @@
 services:
   angemedia-gateway:
-    image: ${ANGEMEDIA_IMAGE:-angemedia-gateway:v0.2.15-local}
+    image: ${ANGEMEDIA_IMAGE:-angemedia-gateway:v0.2.16-local}
     build:
       context: ..
       dockerfile: Dockerfile
@@ -23,6 +23,10 @@ services:
       BUILTIN_PROVIDER_AGNES_IMAGE_ENABLED: ${BUILTIN_PROVIDER_AGNES_IMAGE_ENABLED:-false}
       BUILTIN_PROVIDER_AGNES_VIDEO_ENABLED: ${BUILTIN_PROVIDER_AGNES_VIDEO_ENABLED:-false}
       BUILTIN_PROVIDER_POLLINATIONS_ENABLED: ${BUILTIN_PROVIDER_POLLINATIONS_ENABLED:-false}
+      # Optional Assistant web search (off unless an operator enables a backend).
+      ANGE_WEB_SEARCH_BACKEND: ${ANGE_WEB_SEARCH_BACKEND:-disabled}
+      ANGE_WEB_SEARCH_SEARXNG_URL: ${ANGE_WEB_SEARCH_SEARXNG_URL:-}
+      ANGE_WEB_SEARCH_BRAVE_API_KEY: ${ANGE_WEB_SEARCH_BRAVE_API_KEY:-}
       # Optional provider secrets. Set only the providers you explicitly enable.
       # MODELSCOPE_API_KEY: ${MODELSCOPE_API_KEY}
       # SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY}

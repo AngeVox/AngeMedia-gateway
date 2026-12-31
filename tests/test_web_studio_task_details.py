@@ -24,7 +24,7 @@ if (method === 'keys') {
   const source = fs.readFileSync(new URL('./i18n.js', import.meta.url), 'utf8').replace(/export \{[^}]+\};/, '');
   const dictionaries = vm.runInNewContext(source + ';({zhCN,enUS})');
   result = Object.fromEntries(Object.entries(dictionaries).map(([lang, dict]) =>
-    [lang, Object.keys(dict).filter(key => key.startsWith('jobDisplay.') || key.startsWith('jobs.technicalDetails')).sort()]));
+    [lang, Object.keys(dict).filter(key => key.startsWith('jobDisplay.') || key.startsWith('imageDiagnostic.') || key.startsWith('jobs.technicalDetails')).sort()]));
 } else result = ({formatDate, formatDuration}[method] || display[method])(...JSON.parse(args));
 process.stdout.write(JSON.stringify(result));
 """
@@ -37,7 +37,7 @@ class JobDisplayRuntimeTest(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory()
         cls.work = Path(cls.temp.name)
         (cls.work / 'lib').mkdir()
-        for name in ('i18n.js', 'lib/job-display.js', 'lib/format.js'):
+        for name in ('i18n.js', 'lib/job-display.js', 'lib/image-diagnostic.js', 'lib/format.js'):
             shutil.copyfile(STUDIO / name, cls.work / name)
         (cls.work / 'package.json').write_text('{"type":"module"}')
         (cls.work / 'runner.mjs').write_text(RUNNER, encoding='utf-8')
@@ -55,6 +55,39 @@ class JobDisplayRuntimeTest(unittest.TestCase):
         keys = self.call('zh-CN', 'keys')
         self.assertEqual(keys['zhCN'], keys['enUS'])
         self.assertGreater(len(keys['zhCN']), 100)
+
+    def test_http_facts_not_status_alone_choose_the_recovery_hint(self):
+        for lang, invalid, unknown in [('zh-CN', '参数', '无法确认'), ('en-US', 'parameters', 'unclear')]:
+            for state, hint in [('rejected',invalid), ('unknown',unknown)]:
+                view = {'kind':'image', 'error_code': 'image_provider_failure' if state=='rejected' else 'image_submit_ambiguous',
+                        'attempts':[{'detail':{'submission':{'state':state, 'kind':'validation', 'http_status':400,
+                              'transport':'not-a-real-transport', 'message':'never echo this'}}}]}
+                copy = self.call(lang,'displayJobErrorHint',view)
+                self.assertIn(hint,copy)
+                self.assertIn('HTTP 400',copy)
+                self.assertNotIn('not-a-real-transport',copy)
+                self.assertNotIn('never echo this',copy)
+
+    def test_list_summary_uses_recorded_category_without_inventing_http_evidence(self):
+        job = {'kind':'image','error_code':'image_provider_failure','gateway_stage':'provider_submit',
+               'error_category':'invalid_request', 'human_hint':'fallback'}
+        for lang, text in [('zh-CN','参数'), ('en-US','parameters')]:
+            hint = self.call(lang, 'displayJobErrorHint', job)
+            self.assertIn(text, hint)
+            self.assertNotIn('HTTP', hint)
+            self.assertEqual(self.call(lang,'displayJobErrorHint',{**job,'error_category':'unknown_provider_error'}), 'fallback')
+
+    def test_detail_suppresses_only_duplicate_localized_image_phase_message(self):
+        job = {'kind':'image','error_code':'image_submit_ambiguous',
+               'human_hint':'本次提交结果未知，请核对原渠道任务；不要再次生成。',
+               'error_message':'本次提交结果未知，请核对原渠道任务；不要再次生成。'}
+        for lang in ('zh-CN','en-US'):
+            self.assertFalse(self.call(lang,'showJobDetailErrorMessage',job))
+            self.assertTrue(self.call(lang,'showJobErrorMessage',job))
+            self.assertTrue(self.call(lang,'showJobDetailErrorMessage',{**job,'error_message':'Distinct diagnostic'}))
+            self.assertTrue(self.call(lang,'showJobDetailErrorMessage',{**job,'error_code':'new_error'}))
+            self.assertTrue(self.call(lang,'showJobDetailErrorMessage',{**job,'kind':'video'}))
+            self.assertFalse(self.call(lang,'showJobDetailErrorMessage',{**job,'error_message':''}))
 
     def test_settings_have_localized_names_and_values(self):
         for lang, name, auto, builtin in [('zh-CN', '图片尺寸', '自动选择', '内置渠道'),

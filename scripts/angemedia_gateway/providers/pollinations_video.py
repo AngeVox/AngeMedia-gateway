@@ -62,7 +62,8 @@ async def _json(response):
     return data
 
 
-async def _save_mp4(response: httpx.Response, destination: Path):
+async def _stage_mp4(response: httpx.Response, destination: Path):
+    """Write a bounded transport response to worker-owned staging, not a published asset."""
     content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     length = response.headers.get("content-length")
     if (content_type != "video/mp4" or response.headers.get("content-encoding", "identity") != "identity"
@@ -78,34 +79,11 @@ async def _save_mp4(response: httpx.Response, destination: Path):
             stream.write(chunk)
     if length is not None and total != int(length):
         raise ProviderProtocolError("Pollinations video media length does not match")
-    # 扫描顶层容器边界，避免把上游误标的错误页或截断文件当作成功结果。
-    required = {b"ftyp", b"moov", b"mdat"}
-    with destination.open("rb") as stream:
-        offset = 0
-        for _ in range(4096):
-            if offset == total:
-                if not required:
-                    return
-                break
-            header = stream.read(8)
-            if len(header) != 8:
-                break
-            size, kind = int.from_bytes(header[:4], "big"), header[4:]
-            header_size = 8
-            if size == 1:
-                extended = stream.read(8)
-                if len(extended) != 8:
-                    break
-                size, header_size = int.from_bytes(extended, "big"), 16
-            elif size == 0:
-                size = total - offset
-            if size < header_size or offset + size > total:
-                break
-            if size > header_size and (kind != b"ftyp" or size >= header_size + 8):
-                required.discard(kind)
-            offset += size
-            stream.seek(offset)
-    raise ProviderProtocolError("Pollinations video media is incomplete or invalid")
+
+
+def validate_pollinations_mp4(path: Path):
+    from ..video_container import validate_video_file
+    validate_video_file(path, extension=".mp4")
 
 
 class PollinationsVideoProvider:
@@ -156,7 +134,9 @@ class PollinationsVideoProvider:
         async with self._request(path, operation="video submit", statuses=(200, 202),
                                  params=params, submit=True) as (response, root):
             if response.status_code == 200:
-                await _save_mp4(response, destination)
+                await _stage_mp4(response, destination)
+                # This synchronous response is the only receipt for the next durable stage.
+                validate_pollinations_mp4(destination)
                 return VideoReceipt(None)
             data = await _json(response)
             task_id = data.get("id")
@@ -187,6 +167,7 @@ class PollinationsVideoProvider:
             return VideoObservation(status, _retry_after(response))
 
     async def retrieve(self, task_id, destination):
+        """Stage the private response; the import operation validates before registering it."""
         path = self._job_path(task_id) + "/result"
         async with self._request(path, operation="video result") as (response, _):
-            await _save_mp4(response, destination)
+            await _stage_mp4(response, destination)

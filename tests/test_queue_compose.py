@@ -35,6 +35,10 @@ class QueueComposeContractTest(unittest.TestCase):
             self.assertIn("angemedia-uploads:/app/uploads", volumes)
         self.assertEqual(services["worker"]["depends_on"]["redis"]["condition"], "service_healthy")
         self.assertEqual(services["dispatcher"]["depends_on"]["redis"]["condition"], "service_healthy")
+        probe = services["worker"]["healthcheck"]["test"]
+        self.assertIn("inspect", probe[1])
+        self.assertIn('celery@$$(hostname)', probe[1])
+        self.assertIn(" ping", probe[1])
         self.assertIn("healthcheck", services["dispatcher"])
 
     def test_queue_environment_is_explicit(self) -> None:

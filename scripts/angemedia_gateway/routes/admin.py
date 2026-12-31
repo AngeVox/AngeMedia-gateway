@@ -3,13 +3,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict
 
 from . import admin_auth, admin_gateway_keys
+from .catalog_context import prefetch_catalog
 from ..image_markup import ImageMarkupError
+from ..image_mask import ImageMaskError
+from ..reference_images import UnsafeImageReference
 from ..config_metadata import metadata_response, validate_config_settings
-from ..providers.catalog.loader import CatalogValidationError, load_provider_catalog
+from ..providers.catalog.snapshot import get_snapshot
 from ..schemas import ConfigUpdateRequest, ImageRequest
 from ..services.video_job_admission import QueuedVideoRequest
 from ..services.admin_service import (
@@ -30,11 +33,9 @@ from ..services.reference_relay_config import ReferenceRelayConfigError, Referen
 from ..services.queue_runtime import QueueRuntimeError, QueueRuntimeService
 from ..services.image_execution import CustomProviderNotFound, InvalidImageRequest, NoImageProviderAvailable
 from ..services.image_job_admission import ImageJobAdmissionService
-from ..services.maintenance_retention import (
-    RetentionPolicyError,
-    retention_cleanup,
-    retention_preview,
-)
+from .admin_access import AdminSessionAccess
+from .cleanup_access import preview_response, confirm_response, cancel_response
+from ..services.cleanup_scope import RetentionSelection, CleanupConfirmation, CleanupCancellation
 from ..services.video_job_refresh import VideoJobRefreshError, VideoJobRefreshService
 from ..services.video_execution import VideoProviderDisabled as QueuedVideoProviderDisabled
 from ..services.video_job_admission import VideoJobAdmissionService
@@ -94,7 +95,7 @@ class _QueueSwitchRequest(BaseModel):
     redis_url: str | None = None
 
 
-@router.post("/v1/admin/jobs/images", status_code=status.HTTP_202_ACCEPTED)
+@router.post("/v1/admin/jobs/images", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require_admin_auth), Depends(prefetch_catalog)])
 def submit_image_job(
     req: ImageRequest,
     session: dict[str, Any] = Depends(require_admin_auth),
@@ -103,8 +104,13 @@ def submit_image_job(
         raise HTTPException(status_code=403, detail="gateway API keys cannot submit Studio jobs")
     try:
         admitted = image_job_admission_service.submit(req)
-    except ImageMarkupError as exc:
+    except (ImageMarkupError, ImageMaskError) as exc:
         raise HTTPException(status_code=400, detail={"message": str(exc), "code": exc.code}) from exc
+    except UnsafeImageReference as exc:
+        raise HTTPException(status_code=400, detail={
+            "message": "Upload a readable image or choose a stored image from your library.",
+            "code": "image_reference_unavailable",
+        }) from exc
     except InvalidImageRequest as exc:
         raise HTTPException(status_code=400, detail={"message": str(exc), "code": "invalid_image_request"}) from exc
     except CustomProviderNotFound as exc:
@@ -124,7 +130,7 @@ def submit_image_job(
     }
 
 
-@router.post("/v1/admin/jobs/videos", status_code=status.HTTP_202_ACCEPTED)
+@router.post("/v1/admin/jobs/videos", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require_admin_auth), Depends(prefetch_catalog)])
 async def submit_video_job(
     req: QueuedVideoRequest,
     session: dict[str, Any] = Depends(require_admin_auth),
@@ -162,14 +168,14 @@ async def refresh_video_job(job_id: str) -> dict[str, Any]:
 
 
 @router.get("/v1/admin/dashboard/summary")
-async def dashboard_summary(session: dict[str, Any] = Depends(require_admin_auth)) -> dict[str, Any]:
+def dashboard_summary(session: dict[str, Any] = Depends(require_admin_auth)) -> dict[str, Any]:
     if session.get("auth_type") != "session":
         raise HTTPException(status_code=403, detail="gateway API keys cannot access Admin Dashboard")
     return {"data": dashboard_summary_service.summary()}
 
 
 @router.get("/v1/admin/diagnostics/summary")
-async def diagnostics_summary(session: dict[str, Any] = Depends(require_admin_auth)) -> dict[str, Any]:
+def diagnostics_summary(session: dict[str, Any] = Depends(require_admin_auth)) -> dict[str, Any]:
     if session.get("auth_type") != "session":
         raise HTTPException(status_code=403, detail="gateway API keys cannot access Admin Diagnostics")
     return {"data": diagnostics_summary_service.summary()}
@@ -203,29 +209,21 @@ def switch_queue_runtime(payload: _QueueSwitchRequest) -> dict[str, Any]:
 
 
 @router.post("/v1/admin/maintenance/retention/preview")
-async def maintenance_retention_preview(
-    payload: dict[str, Any] = Body(default_factory=dict),
-    session: dict[str, Any] = Depends(require_admin_auth),
-) -> dict[str, Any]:
-    if session.get("auth_type") != "session":
-        raise HTTPException(status_code=403, detail="gateway API keys cannot access Admin Maintenance")
-    try:
-        return {"data": retention_preview(payload)}
-    except RetentionPolicyError as exc:
-        raise HTTPException(status_code=400, detail={"error": exc.code, "field": exc.field}) from exc
+async def maintenance_retention_preview(payload: RetentionSelection, access: AdminSessionAccess,
+                                        request: Request, response: Response):
+    return await preview_response(access, "retention", payload, request, response)
 
 
 @router.post("/v1/admin/maintenance/retention/clean")
-async def maintenance_retention_clean(
-    payload: dict[str, Any] = Body(default_factory=dict),
-    session: dict[str, Any] = Depends(require_admin_auth),
-) -> dict[str, Any]:
-    if session.get("auth_type") != "session":
-        raise HTTPException(status_code=403, detail="gateway API keys cannot access Admin Maintenance")
-    try:
-        return {"ok": True, "data": retention_cleanup(payload)}
-    except RetentionPolicyError as exc:
-        raise HTTPException(status_code=400, detail={"error": exc.code, "field": exc.field}) from exc
+async def maintenance_retention_clean(payload: CleanupConfirmation, access: AdminSessionAccess,
+                                      request: Request, response: Response):
+    return await confirm_response(access, "retention", payload, request, response)
+
+
+@router.post("/v1/admin/maintenance/retention/cancel")
+async def maintenance_retention_cancel(payload: CleanupCancellation, access: AdminSessionAccess,
+                                       request: Request, response: Response):
+    return await cancel_response(access, "retention", payload, request, response)
 
 
 @router.get("/v1/admin/config", dependencies=[Depends(require_admin_auth)])
@@ -260,16 +258,13 @@ async def get_provider_templates() -> dict[str, Any]:
     return {"data": admin_service.provider_templates()}
 
 
-@router.get("/v1/admin/catalog", dependencies=[Depends(require_admin_auth)])
-async def get_provider_catalog() -> dict[str, Any]:
-    try:
-        catalog = load_provider_catalog()
-    except CatalogValidationError as exc:
-        raise HTTPException(status_code=500, detail="Provider catalog is invalid") from exc
-    return provider_runtime_config_service.catalog_response(catalog)
+@router.get("/v1/admin/catalog", dependencies=[Depends(require_admin_auth), Depends(prefetch_catalog)])
+def get_provider_catalog() -> dict[str, Any]:
+    snapshot = get_snapshot()
+    return {**provider_runtime_config_service.catalog_response(snapshot.catalog), "catalog_digest": snapshot.digest}
 
 
-@router.post("/v1/admin/providers", dependencies=[Depends(require_admin_auth)])
+@router.post("/v1/admin/providers", dependencies=[Depends(require_admin_auth), Depends(prefetch_catalog)])
 async def save_custom_provider(provider: dict[str, Any]) -> dict[str, Any]:
     try:
         data = provider_admin_service.create_provider(provider)
@@ -278,13 +273,13 @@ async def save_custom_provider(provider: dict[str, Any]) -> dict[str, Any]:
     return {"data": data}
 
 
-@router.get("/v1/admin/provider-configs", dependencies=[Depends(require_admin_auth)])
-async def list_provider_runtime_configs() -> dict[str, Any]:
+@router.get("/v1/admin/provider-configs", dependencies=[Depends(require_admin_auth), Depends(prefetch_catalog)])
+def list_provider_runtime_configs() -> dict[str, Any]:
     return {"data": provider_runtime_config_service.list_configs()}
 
 
 @router.post("/v1/admin/provider-configs/{provider_id}", dependencies=[Depends(require_admin_auth)])
-async def update_provider_runtime_config_api(
+def update_provider_runtime_config_api(
     provider_id: str,
     payload: _ProviderRuntimeConfigUpdate,
 ) -> dict[str, Any]:
@@ -299,7 +294,7 @@ async def update_provider_runtime_config_api(
 
 
 @router.post("/v1/admin/provider-configs/{provider_id}/clear-key", dependencies=[Depends(require_admin_auth)])
-async def clear_provider_runtime_key(provider_id: str) -> dict[str, Any]:
+def clear_provider_runtime_key(provider_id: str) -> dict[str, Any]:
     try:
         data = provider_runtime_config_service.clear_key(provider_id)
     except ProviderRuntimeConfigError as exc:
@@ -307,7 +302,7 @@ async def clear_provider_runtime_key(provider_id: str) -> dict[str, Any]:
     return {"data": data}
 
 
-@router.post("/v1/admin/provider-configs/{provider_id}/test", dependencies=[Depends(require_admin_auth)])
+@router.post("/v1/admin/provider-configs/{provider_id}/test", dependencies=[Depends(require_admin_auth), Depends(prefetch_catalog)])
 async def test_provider_runtime_connection(provider_id: str) -> dict[str, Any]:
     try:
         data = await provider_runtime_config_service.test_connection(provider_id)
@@ -333,7 +328,7 @@ async def update_global_provider_transport(payload: _ProviderTransportConfigUpda
     return {"data": data}
 
 
-@router.get("/v1/admin/provider-transport/{provider_id}", dependencies=[Depends(require_admin_auth)])
+@router.get("/v1/admin/provider-transport/{provider_id}", dependencies=[Depends(require_admin_auth), Depends(prefetch_catalog)])
 async def get_provider_transport(provider_id: str) -> dict[str, Any]:
     try:
         data = provider_transport_config_service.get_config(provider_id)
@@ -342,7 +337,7 @@ async def get_provider_transport(provider_id: str) -> dict[str, Any]:
     return {"data": data}
 
 
-@router.post("/v1/admin/provider-transport/{provider_id}", dependencies=[Depends(require_admin_auth)])
+@router.post("/v1/admin/provider-transport/{provider_id}", dependencies=[Depends(require_admin_auth), Depends(prefetch_catalog)])
 async def update_provider_transport(
     provider_id: str,
     payload: _ProviderTransportConfigUpdate,
@@ -371,7 +366,7 @@ async def update_reference_relay_config(payload: _ReferenceRelayConfigUpdate) ->
     return {"data": data}
 
 
-@router.get("/v1/admin/providers/{provider_id}", dependencies=[Depends(require_admin_auth)])
+@router.get("/v1/admin/providers/{provider_id}", dependencies=[Depends(require_admin_auth), Depends(prefetch_catalog)])
 async def get_provider_detail(provider_id: str) -> dict[str, Any]:
     try:
         return {"data": provider_admin_service.provider_detail(provider_id)}
@@ -379,7 +374,7 @@ async def get_provider_detail(provider_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
 
-@router.patch("/v1/admin/providers/{provider_id}", dependencies=[Depends(require_admin_auth)])
+@router.patch("/v1/admin/providers/{provider_id}", dependencies=[Depends(require_admin_auth), Depends(prefetch_catalog)])
 async def edit_custom_provider(provider_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     try:
         return {"data": provider_admin_service.edit_provider(provider_id, payload)}
@@ -388,7 +383,7 @@ async def edit_custom_provider(provider_id: str, payload: dict[str, Any]) -> dic
 
 
 @router.post("/v1/admin/providers/{provider_id}/enabled", dependencies=[Depends(require_admin_auth)])
-async def set_provider_enabled(provider_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+def set_provider_enabled(provider_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     enabled = str(payload.get("enabled", "true")).strip().lower() in {"1", "true", "yes", "on"}
     return {"ok": True, "data": admin_service.set_provider_enabled(provider_id, enabled)}
 
@@ -404,7 +399,7 @@ async def set_provider_sort(provider_id: str, payload: dict[str, Any]) -> dict[s
     return {"ok": True, "data": admin_service.sort_provider(provider_id, sort_order)}
 
 
-@router.post("/v1/admin/providers/{provider_id}/test", dependencies=[Depends(require_admin_auth)])
+@router.post("/v1/admin/providers/{provider_id}/test", dependencies=[Depends(require_admin_auth), Depends(prefetch_catalog)])
 async def test_provider(provider_id: str) -> dict[str, Any]:
     try:
         return await provider_admin_service.test_provider(provider_id)
@@ -423,7 +418,7 @@ async def remove_custom_provider(provider_id: str) -> dict[str, Any]:
     return {"ok": True}
 
 
-@router.get("/v1/admin/provider-status", dependencies=[Depends(require_admin_auth)])
+@router.get("/v1/admin/provider-status", dependencies=[Depends(require_admin_auth), Depends(prefetch_catalog)])
 async def get_provider_status() -> dict[str, Any]:
     """返回普通用户可读的渠道状态；自定义渠道可选查询 status/quota。"""
     try:

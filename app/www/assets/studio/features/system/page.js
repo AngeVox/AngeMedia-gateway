@@ -25,8 +25,10 @@ function kv(items) {
 }
 
 function processText(processes) {
-  const dispatcher = processes?.dispatcher ? t('system.running') : t('system.stopped');
-  const worker = processes?.worker ? t('system.running') : t('system.stopped');
+  const state = value => t(value === true ? 'system.running'
+    : value === false ? 'system.stopped' : 'system.processUnverified');
+  const dispatcher = state(processes?.dispatcher);
+  const worker = state(processes?.worker);
   return t('system.dispatcher') + ': ' + dispatcher + ' · ' + t('system.worker') + ': ' + worker;
 }
 
@@ -108,7 +110,8 @@ function renderSystem(content, summary, reload) {
       metricCard({
         label: t('system.currentBackend'),
         value: safeText(summary.backend || '-', 32),
-        meta: summary.backend === 'local' ? t('system.localRecommended') : t('system.redisMode'),
+        meta: summary.backend === 'local' ? t('system.localRecommended')
+          : summary.backend === 'celery' ? t('system.redisMode') : t('system.queueDisabled'),
         tone: summary.backend === 'local' ? 'teal' : 'blue',
       }),
       metricCard({
@@ -124,13 +127,14 @@ function renderSystem(content, summary, reload) {
         tone: canSwitch ? 'violet' : 'gold',
       }),
     ),
-    el('div', { class: 'diagnostics-grid' },
+    el('div', { class: 'diagnostics-grid system-grid' },
       panel({
         title: t('system.queueTitle'),
         subtitle: t('system.queueCopy'),
         className: 'diagnostics-section',
       },
-        kv([
+        el('div', { class: 'panel-body form-stack' },
+          kv([
           { label: t('system.backend'), value: summary.backend || '-' },
           { label: t('system.redisConfigured'), value: summary.redis_configured ? t('system.yes') : t('system.no') },
           { label: t('system.processes'), value: processText(summary.processes || {}) },
@@ -142,13 +146,15 @@ function renderSystem(content, summary, reload) {
             disabled: !canSwitch || busy || summary.backend === 'local',
           }),
         ),
+        ),
       ),
       panel({
         title: t('system.redisTitle'),
         subtitle: t('system.redisCopy'),
         className: 'diagnostics-section',
       },
-        field(t('system.redisUrl'), redisInput, { help: t('system.redisUrlHelp') }),
+        el('div', { class: 'panel-body form-stack' },
+          field(t('system.redisUrl'), redisInput, { help: t('system.redisUrlHelp') }),
         el('div', { class: 'action-row' },
           detect,
           button(summary.backend === 'celery' ? t('system.rebindRedis') : t('system.useRedis'), {
@@ -157,14 +163,17 @@ function renderSystem(content, summary, reload) {
             disabled: !canSwitch || busy,
           }),
         ),
-        detection,
+          detection,
+        ),
       ),
       panel({
         title: t('system.safetyTitle'),
         subtitle: t('system.safetyCopy'),
         className: 'diagnostics-section diagnostics-section-wide',
       },
-        el('p', { class: 'card-subtitle' }, t('system.safetyDetail')),
+        el('div', { class: 'panel-body' },
+          el('p', { class: 'card-subtitle' }, t('system.safetyDetail')),
+        ),
       ),
     ),
   );
@@ -184,7 +193,8 @@ export async function render() {
     } catch (error) {
       if (!current()) return;
       mount(content,
-        pageHeader({ kicker: t('system.kicker'), title: t('system.title'), subtitle: t('system.subtitle') }),
+        pageHeader({ kicker: t('system.kicker'), title: t('system.title'), subtitle: t('system.subtitle'),
+          actions: [button(t('common.refresh'), { onClick: reload })] }),
         errorState(safeErrorMessage(error, t('system.loadFailed'))),
       );
     }

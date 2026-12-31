@@ -70,23 +70,31 @@ function renderTimeline(items) {
   );
 }
 
-function applyPrompt({ promptInput, result, modal, onApply }) {
-  if (!modal.isActive() || !promptInput.isConnected || !result?.model_prompt_en) return;
+function applyPrompt({ promptInput, result, modal, isCurrentDraft }) {
+  if (!modal.isActive() || !promptInput.isConnected || result?.can_apply === false || !result?.model_prompt_en?.trim()) return;
+  if (!isCurrentDraft()) { toast(t('promptCopilot.formChanged'), 'error'); return; }
   promptInput.value = result.model_prompt_en;
   promptInput.dispatchEvent(new Event('input', { bubbles: true }));
-  let appliedControls = true;
-  if (typeof onApply === 'function') {
-    appliedControls = onApply(result) !== false;
-  }
-  toast(appliedControls ? t('promptCopilot.applied') : t('promptCopilot.appliedPromptOnly'), appliedControls ? 'success' : 'warning');
+  toast(t('promptCopilot.applied'), 'success');
   modal.close();
   promptInput.focus();
 }
 
-function renderPreview({ modal, promptInput, originalPrompt, result, onApply, language }) {
+function renderRecommendation(route) {
+  if (!route?.model || !route.provider) return null;
+  return el('section', { class: 'prompt-copilot-section prompt-copilot-section-wide' },
+    el('h3', {}, t('promptCopilot.suggestedSettings')),
+    textBlock('prompt-copilot-text', [route.display_name || route.model, route.provider, route.size].filter(Boolean).join(' · ')),
+    el('p', { class: 'field-help' }, t('promptCopilot.chooseSettings')),
+  );
+}
+
+function renderPreview({ modal, promptInput, originalPrompt, result, language, isCurrentDraft, form }) {
   const { overlay } = modal;
   const body = overlay.querySelector('[data-prompt-copilot-body]');
   body.textContent = '';
+  const current = isCurrentDraft();
+  const allowed = current && result.can_apply !== false && typeof result.model_prompt_en === 'string' && !!result.model_prompt_en.trim();
   body.append(...[
     el('div', { class: 'prompt-copilot-summary' },
       el('span', {}, modeLabel(result.mode)),
@@ -94,7 +102,7 @@ function renderPreview({ modal, promptInput, originalPrompt, result, onApply, la
         t(`jobDisplay.media.${result.input_summary.media_type}`) : t('promptCopilot.mode.unknown')),
       el('span', {}, assistantModeLabel(result.assistant_status)),
     ),
-    renderWarnings(result.warnings),
+    renderWarnings([...(Array.isArray(result.warnings) ? result.warnings : []), ...(!allowed ? [t(current ? 'promptCopilot.notApplicable' : 'promptCopilot.formChanged')] : [])]),
     el('div', { class: 'prompt-copilot-grid' },
       el('section', { class: 'prompt-copilot-section' },
         el('h3', {}, t('promptCopilot.original')),
@@ -105,13 +113,19 @@ function renderPreview({ modal, promptInput, originalPrompt, result, onApply, la
         textBlock('prompt-copilot-text', result.user_display_prompt || (language === 'zh' ? result.user_display_prompt_zh : '')),
       ),
       el('section', { class: 'prompt-copilot-section prompt-copilot-section-wide' },
-        el('h3', {}, t('promptCopilot.englishPrompt')),
+        el('h3', {}, t(allowed ? 'promptCopilot.englishPrompt' : 'promptCopilot.reviewDraft')),
         textBlock('prompt-copilot-code', result.model_prompt_en),
       ),
       el('section', { class: 'prompt-copilot-section prompt-copilot-section-wide' },
         el('h3', {}, t('promptCopilot.notes')),
         renderNotes(result.notes || (language === 'zh' ? result.notes_zh : [])),
       ),
+      form.negativePrompt ? el('section', { class: 'prompt-copilot-section prompt-copilot-section-wide' },
+        el('h3', {}, t('promptCopilot.originalNegative')),
+        textBlock('prompt-copilot-text', form.negativePrompt)) : null,
+      !current ? null : form.referenceContext && !result.route?.reference_context_checked
+        ? (result.route?.model ? el('p', { class: 'field-help' }, t('promptCopilot.referenceModelHint')) : null)
+        : renderRecommendation(result.route),
       renderTimeline(result.timeline),
     ),
   ].filter(Boolean));
@@ -120,19 +134,28 @@ function renderPreview({ modal, promptInput, originalPrompt, result, onApply, la
   footer.textContent = '';
   footer.append(
     button(t('promptCopilot.keepOriginal'), { onClick: modal.close }),
-    copyTextButton(result.model_prompt_en, { label: t('promptCopilot.copyEnglish'), isActive: modal.isActive }),
+    copyTextButton(allowed ? result.model_prompt_en : '', { label: t('promptCopilot.copyEnglish'), isActive: () => modal.isActive() && isCurrentDraft() }),
     button(t('promptCopilot.applyEnglish'), {
       variant: 'primary',
-      onClick: () => applyPrompt({ promptInput, result, modal, onApply }),
+      disabled: !allowed,
+      onClick: () => applyPrompt({ promptInput, result, modal, isCurrentDraft }),
     }),
   );
 }
 
 let activeCopilot = null;
 
-export function openPromptCopilot({ promptInput, mediaType, onApply } = {}) {
+export function openPromptCopilot({ promptInput, mediaType, getFormContext = () => ({}) } = {}) {
   if (!promptInput?.isConnected) return;
-  const originalPrompt = promptInput.value.trim();
+  const source = promptInput.value;
+  const originalPrompt = source.trim();
+  const form = getFormContext();
+  if (form.referencesInvalid) { toast(t('assistantPlan.fixReference'), 'error'); return; }
+  const isCurrentDraft = () => promptInput.isConnected && promptInput.value === source
+    && JSON.stringify(getFormContext()) === JSON.stringify(form);
+  if (originalPrompt.length > 4000 || form.negativePrompt?.length > 1000) {
+    toast(t('promptCopilot.requestTooLong'), 'error'); promptInput.focus(); return;
+  }
   if (!originalPrompt) {
     toast(t('promptCopilot.promptRequired'), 'error');
     promptInput.focus();
@@ -165,10 +188,13 @@ export function openPromptCopilot({ promptInput, mediaType, onApply } = {}) {
         language,
         target_language: 'en',
         strength: 'auto',
+        ...(form.negativePrompt ? { negative_prompt: form.negativePrompt } : {}),
+        ...(form.referenceContext ? { reference_context: form.referenceContext } : {}),
+        ...(form.selectedModel ? { selected_model: form.selectedModel } : {}),
       });
       if (!modal.isActive()) return;
-      if (typeof result?.model_prompt_en !== 'string' || !result.model_prompt_en.trim()) throw new Error();
-      renderPreview({ modal, promptInput, originalPrompt, result, onApply, language });
+      if (result?.can_apply !== false && (typeof result?.model_prompt_en !== 'string' || !result.model_prompt_en.trim())) throw new Error();
+      renderPreview({ modal, promptInput, originalPrompt, result, language, isCurrentDraft, form });
     } catch (error) {
       if (!modal.isActive()) return;
       body.textContent = '';

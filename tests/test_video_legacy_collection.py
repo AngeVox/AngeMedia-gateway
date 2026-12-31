@@ -1,4 +1,5 @@
 """旧任务GET/refresh统一的原子收尾、迟到结果与作品引用保留。"""
+from video_fixture_support import MP4
 import asyncio
 from contextlib import closing
 import json
@@ -22,7 +23,7 @@ class LegacyVideoFixture(ActionWorkerFixture):
                           prompt='原任务正文',external_task_id=task_id)
 
     def localized(self,task_id='legacy-collection',name='collected.mp4'):
-        path=self.output/name;path.write_bytes(b'fixture-video')
+        path=self.output/name;path.write_bytes(MP4)
         return {'task_id':task_id,'status':'completed','video_url':'/generated/'+name,'local_path':str(path),'localized':True}
 
     def refresh_service(self,**kwargs):
@@ -37,7 +38,7 @@ class LegacyVideoFixture(ActionWorkerFixture):
 
 class LegacyCollectionTest(LegacyVideoFixture,unittest.IsolatedAsyncioTestCase):
     async def test_get_and_refresh_share_committed_asset_then_terminal_read_does_no_io(self):
-        job=self.legacy();localized=self.localized();provider=SimpleNamespace(poll_task=AsyncMock(return_value={'status':'completed'}))
+        job=self.legacy();localized=self.localized();provider=SimpleNamespace(poll_task=AsyncMock(return_value={'status':'completed','video_url':'https://cdn.example.test/collected.mp4'}))
         download=AsyncMock(return_value=localized)
         result=await get_video(job['external_task_id'],agnes_video_provider=provider,localize_video_result_func=download)
         self.assertEqual(result['job_status'],'succeeded');self.assertEqual(result['video_url'],'/generated/collected.mp4')
@@ -51,7 +52,7 @@ class LegacyCollectionTest(LegacyVideoFixture,unittest.IsolatedAsyncioTestCase):
         job=self.legacy();provider=SimpleNamespace(poll_task=AsyncMock(return_value={**self.localized(),'Authorization':'Bearer upstream-private'}))
         download=AsyncMock(side_effect=lambda value,**kwargs:value)
         result=await get_video(job['external_task_id'],agnes_video_provider=provider,localize_video_result_func=download)
-        self.assertEqual(result['job_status'],'running');self.assertEqual(result['refresh_status'],'download_pending')
+        self.assertEqual(result['job_status'],'running');self.assertEqual(result['refresh_status'],'output_pending');download.assert_not_awaited()
         self.assertNotIn('video_url',result);self.assertNotIn('upstream-private',repr(result));self.assertEqual(list_assets(job_id=job['id']),[])
 
     async def test_partial_asset_write_is_rolled_back_but_download_pending_can_retry(self):
@@ -101,11 +102,23 @@ class LegacyCollectionTest(LegacyVideoFixture,unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.refresh_service().refresh(job['id']))['refresh_status'],'download_pending')
         self.assertEqual(list_assets(job_id=old['id'])[0],before);self.assertEqual(list_assets(job_id=job['id']),[])
 
+    async def test_missing_provider_link_can_reuse_an_existing_verified_asset(self):
+        job = self.legacy()
+        save_generated_asset(media_type='video', result=self.localized(), prompt='原任务正文',
+                             model=job['model'], provider=job['provider'], duration_ms=0, job_id=job['id'])
+        poll = AsyncMock(return_value={'status': 'completed'})
+        download = AsyncMock(side_effect=AssertionError('原作品可读，不应重新下载'))
+        service = VideoJobRefreshService(poll_task_func=poll, localize_video_result_func=download, min_poll_interval_seconds=0)
+        outcome = await service.refresh(job['id'])
+        self.assertEqual((outcome['status'], outcome['asset_url']), ('succeeded', '/generated/collected.mp4'))
+        self.assertEqual(len(list_assets(job_id=job['id'])), 1)
+        download.assert_not_awaited()
+
     async def test_deleted_local_file_does_not_turn_old_asset_record_into_success(self):
         job=self.legacy();file=self.localized();save_generated_asset(media_type='video',result=file,prompt='原任务正文',model='old',provider='agnes_video',duration_ms=0,job_id=job['id'])
         (self.output/'collected.mp4').unlink()
         service=VideoJobRefreshService(poll_task_func=AsyncMock(return_value={'status':'completed'}),min_poll_interval_seconds=0)
-        self.assertEqual((await service.refresh(job['id']))['refresh_status'],'download_pending')
+        self.assertEqual((await service.refresh(job['id']))['refresh_status'],'output_pending')
         self.assertEqual(get_job(job['id'])['status'],'running')
 
     async def test_wrong_provider_is_not_sent_to_agnes(self):

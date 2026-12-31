@@ -42,9 +42,10 @@ def append_job_event(
 
 
 def list_job_events(job_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+    # The ordinary rowid table records append order when timestamps tie; UUIDs do not.
     with closing(db_connect()) as conn:
         rows = conn.execute(
-            "SELECT * FROM job_events WHERE job_id=? ORDER BY created_at,id LIMIT ?",
+            "SELECT * FROM job_events WHERE job_id=? ORDER BY created_at,rowid LIMIT ?",
             (job_id, max(1, min(int(limit), 500))),
         ).fetchall()
     return [dict(row) for row in rows]

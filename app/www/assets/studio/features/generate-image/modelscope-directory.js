@@ -1,3 +1,4 @@
+import { connectionCheckErrorKey } from '../../lib/safe-error.js';
 import { getTextToImageOperation } from './operation-capabilities.js';
 
 export const MODELSCOPE_PROVIDER_ID = 'modelscope';
@@ -36,6 +37,6 @@ export function modelScopeDirectoryMessage(directory, hasModels, now = Date.now(
       ? 'generateImage.modelScopeAvailable' : 'generateImage.modelScopeEmpty';
   }
   if (directory?.status === 'unsupported') return 'providers.connectionModelScopeOfficialOnly';
-  return directory?.status === 'failed'
-    ? 'generateImage.modelScopeRefreshFailed' : 'generateImage.modelScopeRefreshNeeded';
+  if (directory?.status === 'failed') return connectionCheckErrorKey(directory.errorCode) || 'generateImage.modelScopeRefreshFailed';
+  return 'generateImage.modelScopeRefreshNeeded';
 }

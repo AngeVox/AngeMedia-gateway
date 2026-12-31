@@ -62,7 +62,10 @@ class VideoExecutionService:
         started_at = now_iso()
         started = time.perf_counter()
         raw = await self.provider.submit_task(request)
-        task_id = validate_provider_external_id(str(raw.get("task_id") or raw.get("id") or ""))
+        # external_task_id is our historical name for the identifier used by polling.
+        # Modern responses cannot substitute an async task id for the video query id.
+        query_id = raw.get("video_id") if is_agnes_video_modern(request.model) else raw.get("task_id") or raw.get("id")
+        task_id = validate_provider_external_id(str(query_id or ""))
         status = str(raw.get("status") or "queued").lower()[:64]
         return VideoSubmitResult(
             task_id=task_id,
@@ -80,6 +83,8 @@ class VideoExecutionService:
         else:
             raw = await self.provider.poll_task(safe_task_id)
         status = str(raw.get("status") or "unknown").lower()[:64]
+        from ..video_delivery import check_poll_receipt
+        check_poll_receipt(raw.get("task_id"), safe_task_id)
         video_url = raw.get("video_url")
         if not isinstance(video_url, str) or not video_url:
             video_url = None

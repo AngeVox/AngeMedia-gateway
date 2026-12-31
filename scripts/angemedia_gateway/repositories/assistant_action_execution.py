@@ -22,6 +22,9 @@ def job_intent_digest(job):
     fields = ('kind', 'provider', 'model', 'prompt', 'request_hash', 'request_hash_version', 'payload_schema_version')
     payload = json.loads(job['input_json'])
     facts = {field: job.get(field) for field in fields}
+    # Existing unpinned grants retain their original byte-for-byte intent.
+    if job.get('catalog_digest'):
+        facts['catalog_digest'] = job['catalog_digest']
     # 新分阶段图片把实际执行路由作为运行事实，授权仍绑定最初批准的完整候选链。
     if job.get('kind') == 'image' and payload.get('async_image', {}).get('version') == 1:
         first = payload['route']['routes'][0]

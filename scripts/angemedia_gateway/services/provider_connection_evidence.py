@@ -6,7 +6,7 @@ import hmac
 import json
 import secrets
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
 
 from ..repositories.provider_connection_evidence import begin_connection_probe, finish_connection_probe, get_connection_evidence
 from .provider_connection_test import ProviderConnectionContext, capture_connection_context, probe_builtin_provider_connection
@@ -39,7 +39,11 @@ def _fingerprint(context: ProviderConnectionContext, key: bytes, nonce: str) -> 
 
 def read_connection_evidence(provider_id: str) -> dict[str, Any]:
     """按当前有效配置判断证据；历史成功不可冒充当前可用性。"""
-    row = get_connection_evidence(provider_id)
+    return connection_evidence_from_row(provider_id, get_connection_evidence(provider_id), capture_connection_context)
+
+
+def connection_evidence_from_row(provider_id: str, row: dict | None,
+                                 read_context: Callable[[str], ProviderConnectionContext]) -> dict[str, Any]:
     now = _now()
     if row is None:
         return {"provider_id": provider_id, "status": "not_tested", "evidence_state": "not_tested", "generation_verified": False, "server_time": now.isoformat()}
@@ -47,7 +51,7 @@ def read_connection_evidence(provider_id: str) -> dict[str, Any]:
     nonce = row["fingerprint_key"]
     key = load_evidence_key() if not row["invalidated"] and nonce.startswith("v2:") else None
     if key is None or not hmac.compare_digest(
-        row["fingerprint"], _fingerprint(capture_connection_context(provider_id), key, nonce)
+        row["fingerprint"], _fingerprint(read_context(provider_id), key, nonce)
     ):
         state = "configuration_changed"
     elif now >= datetime.fromisoformat(row["expires_at"]):

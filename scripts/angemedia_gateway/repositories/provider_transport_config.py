@@ -24,19 +24,24 @@ def _scope(provider_id: str | None) -> str:
     return f"PROVIDER_{value}"
 
 
-def _keys(provider_id: str | None) -> tuple[str, str]:
+def transport_setting_keys(provider_id: str | None) -> tuple[str, str]:
     scope = _scope(provider_id)
     return f"{_PREFIX}_{scope}_MODE", f"{_PREFIX}_{scope}_PROXY_URL"
 
 
 def get_provider_transport_config(provider_id: str | None = None) -> dict[str, Any]:
-    mode_key, proxy_key = _keys(provider_id)
+    mode_key, proxy_key = transport_setting_keys(provider_id)
     with closing(db_connect()) as conn:
         rows = conn.execute(
             "SELECT key, value FROM config WHERE key IN (?, ?)",
             (mode_key, proxy_key),
         ).fetchall()
     values = {str(row["key"]): str(row["value"]) for row in rows}
+    return transport_from_settings(provider_id, values)
+
+
+def transport_from_settings(provider_id: str | None, values: dict[str, str]) -> dict[str, Any]:
+    mode_key, proxy_key = transport_setting_keys(provider_id)
     return {
         "transport_mode": values.get(mode_key) or None,
         "proxy_url": values.get(proxy_key) or None,
@@ -49,7 +54,7 @@ def update_provider_transport_config(
     transport_mode: str | None | object = _UNSET,
     proxy_url: str | None | object = _UNSET,
 ) -> dict[str, Any]:
-    mode_key, proxy_key = _keys(provider_id)
+    mode_key, proxy_key = transport_setting_keys(provider_id)
     updates = ((mode_key, transport_mode), (proxy_key, proxy_url))
     now = now_iso()
     with db_transaction(immediate=True) as conn:

@@ -51,12 +51,15 @@ assert.equal(second.nextRequest()(),true);content.remove();assert.equal(second.i
     def test_creator_bootstrap_drops_late_success_and_failure(self):
         self.run_case(r"""
 for(const media of ['image','video'])for(const failure of [false,true]){
- location.hash='#/generate/'+media;const pending=deferred();let calls=0;
- api.get=()=>{calls++;return pending.promise;};
+ location.hash='#/generate/'+media;const pending=deferred(),requests=[];
+ api.get=path=>{requests.push(path);return pending.promise;};
  const {render}=await import('./studio/features/generate-'+media+'/page.js');const rendering=render();
- location.hash='#/jobs';content.textContent='Current jobs page';
+ // Both creators now defer reference-library reads until the user opens the picker.
+ assert.deepEqual(requests,['/admin/catalog']);
+ route('#/jobs');content.textContent='Current jobs page';
  if(failure)pending.reject(new Error('late error'));else pending.resolve({});await rendering;
- assert.equal(content.textContent,'Current jobs page');assert.equal(calls,media==='image'?1:2);
+ assert.equal(content.textContent,'Current jobs page');assert.equal(toasts.children.length,0);
+ assert.deepEqual(requests,['/admin/catalog']);
 }
 """)
 

@@ -13,9 +13,9 @@
 }
 .prompt-copilot-header .kicker {
   margin: 0 0 4px;
-  color: var(--cyan);
+  color: var(--accent);
   font-size: 11px;
-  font-weight: 900;
+  font-weight: 600;
   letter-spacing: 0;
 }
 .prompt-copilot-modal .modal-copy {
@@ -43,12 +43,12 @@
   min-width: 0;
   padding: 5px 9px;
   border: 1px solid var(--line);
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
   color: var(--muted);
   font-size: 12px;
-  font-weight: 760;
+  font-weight: 600;
   overflow-wrap: anywhere;
-  background: rgba(7, 17, 31, 0.26);
+  background: var(--panel-2);
 }
 .prompt-copilot-grid {
   min-width: 0;
@@ -62,8 +62,8 @@
   gap: 8px;
   padding: 12px;
   border: 1px solid var(--line);
-  border-radius: 14px;
-  background: rgba(8, 20, 40, 0.28);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
 }
 .prompt-copilot-section-wide {
   grid-column: 1 / -1;
@@ -83,10 +83,10 @@
 .prompt-copilot-code {
   padding: 10px;
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: var(--radius-sm);
   color: var(--text);
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-  background: rgba(3, 10, 22, 0.34);
+  background: var(--panel-2);
 }
 .prompt-copilot-notes,
 .prompt-copilot-warning ul {
@@ -127,18 +127,15 @@
   display: grid;
   gap: 6px;
   padding: 10px 12px;
-  border: 1px solid rgba(255, 209, 102, 0.3);
-  border-radius: 13px;
-  background: rgba(255, 209, 102, 0.08);
+  border: 1px solid var(--warning);
+  border-radius: var(--radius-sm);
+  background: var(--warning-bg);
 }
 .prompt-copilot-actions {
   justify-content: flex-end;
   flex-wrap: wrap;
 }
-html[data-theme="light"] .prompt-copilot-section,
-html[data-theme="light"] .prompt-copilot-summary span {
-  background: rgba(238, 244, 250, 0.72);
-}
+
 .assistant-plan-modal {
   width: min(900px, calc(100vw - 28px));
   max-height: min(88dvh, 800px);
@@ -154,7 +151,7 @@ html[data-theme="light"] .prompt-copilot-summary span {
   background: var(--bg-2);
 }
 dialog.assistant-settings-modal:not([open]) { display: none; }
-dialog.assistant-settings-modal::backdrop { background: rgba(2, 8, 18, 0.72); }
+dialog.assistant-settings-modal::backdrop { background: var(--scrim); }
 .assistant-settings-form [hidden] { display: none !important; }
 .assistant-chat-modal.is-settings { grid-template-rows: minmax(0, 1fr); }
 .modal-overlay[data-assistant-dialog] { padding: 12px; }
@@ -169,10 +166,10 @@ dialog.assistant-settings-modal::backdrop { background: rgba(2, 8, 18, 0.72); }
   margin: 0;
   padding: 10px 12px;
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: var(--radius-sm);
   overflow-wrap: anywhere;
   color: var(--muted);
-  background: rgba(7, 17, 31, 0.26);
+  background: var(--panel-2);
 }
 .assistant-settings-status.assistant-settings-status-success {
   color: var(--success);
@@ -209,8 +206,8 @@ dialog.assistant-settings-modal::backdrop { background: rgba(2, 8, 18, 0.72); }
   grid-template-rows: auto minmax(0, 1fr);
   padding: 10px;
   border: 1px solid var(--line);
-  border-radius: 14px;
-  background: rgba(8, 20, 40, 0.22);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
   overflow: hidden;
 }
 .assistant-chat-main {
@@ -239,12 +236,12 @@ dialog.assistant-settings-modal::backdrop { background: rgba(2, 8, 18, 0.72); }
   align-items: center;
   padding: 8px;
   border: 1px solid var(--line);
-  border-radius: 12px;
-  background: rgba(3, 10, 22, 0.22);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
 }
 .assistant-chat-session.is-active {
-  border-color: rgba(48, 230, 211, 0.45);
-  background: rgba(48, 230, 211, 0.08);
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }
 .assistant-chat-session-main {
   min-width: 0;
@@ -284,8 +281,8 @@ dialog.assistant-settings-modal::backdrop { background: rgba(2, 8, 18, 0.72); }
   min-width: 0;
   padding: 13px;
   border: 1px solid var(--line);
-  border-radius: 14px;
-  background: rgba(8, 20, 40, 0.28);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
 }
 .assistant-chat-message {
   justify-self: start;
@@ -296,10 +293,10 @@ dialog.assistant-settings-modal::backdrop { background: rgba(2, 8, 18, 0.72); }
 }
 .assistant-chat-message-user {
   justify-self: end;
-  border-color: rgba(48, 230, 211, 0.35);
+  border-color: var(--accent);
   border-end-start-radius: 14px;
   border-end-end-radius: 4px;
-  background: rgba(48, 230, 211, 0.08);
+  background: var(--accent-soft);
 }
 .assistant-chat-message-user .assistant-chat-role {
   text-align: end;
@@ -308,7 +305,7 @@ dialog.assistant-settings-modal::backdrop { background: rgba(2, 8, 18, 0.72); }
   margin: 0 0 6px;
   color: var(--muted);
   font-size: 12px;
-  font-weight: 800;
+  font-weight: 600;
 }
 .assistant-chat-content {
   overflow-wrap: anywhere;
@@ -327,7 +324,7 @@ dialog.assistant-settings-modal::backdrop { background: rgba(2, 8, 18, 0.72); }
 .assistant-chat-timeline-panel summary {
   cursor: pointer;
   color: var(--accent);
-  font-weight: 800;
+  font-weight: 600;
 }
 .assistant-chat-timeline {
   display: grid;
@@ -335,7 +332,7 @@ dialog.assistant-settings-modal::backdrop { background: rgba(2, 8, 18, 0.72); }
   margin: 10px 0 0;
   padding: 10px;
   border: 1px dashed var(--line);
-  border-radius: 12px;
+  border-radius: var(--radius-sm);
   list-style: none;
 }
 .assistant-chat-timeline li {
@@ -347,7 +344,7 @@ dialog.assistant-settings-modal::backdrop { background: rgba(2, 8, 18, 0.72); }
 }
 .assistant-chat-tool {
   color: var(--accent);
-  font-weight: 800;
+  font-weight: 600;
 }
 .assistant-chat-input {
   width: 100%;
@@ -356,9 +353,9 @@ dialog.assistant-settings-modal::backdrop { background: rgba(2, 8, 18, 0.72); }
   max-height: 150px;
   padding: 13px 14px;
   border: 1px solid var(--line);
-  border-radius: 14px;
+  border-radius: var(--radius-sm);
   color: var(--text);
-  background: rgba(3, 10, 22, 0.34);
+  background: var(--panel);
   outline: none;
 }
 .assistant-chat-status {
@@ -371,6 +368,23 @@ dialog.assistant-settings-modal::backdrop { background: rgba(2, 8, 18, 0.72); }
   gap: 10px;
   min-width: 0;
 }
+.assistant-search-composer { display: grid; gap: 4px; min-width: 0; }
+.assistant-search-composer .toggle { width: fit-content; min-height: 28px; }
+.assistant-search-composer .toggle input:focus-visible + .toggle-track { outline: 2px solid var(--accent); outline-offset: 3px; }
+.assistant-search-composer .toggle input:disabled + .toggle-track { opacity: 0.55; }
+.assistant-search-composer .card-subtitle { margin: 0; overflow-wrap: anywhere; }
+.assistant-chat-options { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 12px; min-width: 0; }
+.assistant-model-choice, .assistant-model-picker { display: grid; gap: 4px; min-width: 0; max-width: 100%; }
+.assistant-model-choice { flex: 1 1 140px; justify-items: start; }
+.assistant-model-picker, .assistant-model-picker .control { width: 100%; min-width: 0; max-width: 100%; }
+.assistant-model-choice .card-subtitle { margin: 0; overflow-wrap: anywhere; }
+.assistant-business-observation { margin: 6px 0 0; font-size: 12px; overflow-wrap: anywhere; }
+.assistant-search-sources { margin: 8px 0; padding: 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); min-width: 0; overflow-wrap: anywhere; }
+.assistant-search-sources summary { cursor: pointer; font-weight: 600; }
+.assistant-search-sources ol { padding-inline-start: 20px; display: grid; gap: 8px; margin-bottom: 0; }
+.assistant-search-sources a { color: var(--accent); text-decoration: underline; }
+.assistant-search-sources p { margin: 4px 0; font-size: 12px; }
+.assistant-search-domain { display: block; font-size: 11px; color: var(--muted); }
 .assistant-chat-header-actions,
 .assistant-chat-actions {
   justify-content: flex-end;
@@ -384,9 +398,9 @@ dialog.assistant-settings-modal::backdrop { background: rgba(2, 8, 18, 0.72); }
   max-height: 180px;
   padding: 13px 14px;
   border: 1px solid var(--line);
-  border-radius: 14px;
+  border-radius: var(--radius-sm);
   color: var(--text);
-  background: rgba(3, 10, 22, 0.34);
+  background: var(--panel);
   outline: none;
 }
 .assistant-plan-body {
@@ -409,12 +423,12 @@ dialog.assistant-settings-modal::backdrop { background: rgba(2, 8, 18, 0.72); }
   min-width: 0;
   padding: 5px 9px;
   border: 1px solid var(--line);
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
   color: var(--muted);
   font-size: 12px;
-  font-weight: 760;
+  font-weight: 600;
   overflow-wrap: anywhere;
-  background: rgba(7, 17, 31, 0.26);
+  background: var(--panel-2);
 }
 .assistant-plan-grid {
   min-width: 0;
@@ -428,8 +442,8 @@ dialog.assistant-settings-modal::backdrop { background: rgba(2, 8, 18, 0.72); }
   gap: 8px;
   padding: 12px;
   border: 1px solid var(--line);
-  border-radius: 14px;
-  background: rgba(8, 20, 40, 0.28);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
 }
 .assistant-plan-section-wide {
   grid-column: 1 / -1;
@@ -450,20 +464,7 @@ dialog.assistant-settings-modal::backdrop { background: rgba(2, 8, 18, 0.72); }
   justify-content: flex-end;
   flex-wrap: wrap;
 }
-html[data-theme="light"] .assistant-plan-input,
-html[data-theme="light"] .assistant-chat-input,
-html[data-theme="light"] .assistant-chat-sidebar,
-html[data-theme="light"] .assistant-chat-session,
-html[data-theme="light"] .assistant-chat-empty,
-html[data-theme="light"] .assistant-chat-message,
-html[data-theme="light"] .assistant-settings-status,
-html[data-theme="light"] .assistant-plan-section,
-html[data-theme="light"] .assistant-plan-summary span {
-  background: rgba(238, 244, 250, 0.72);
-}
-html[data-theme="light"] .assistant-chat-message-user {
-  background: rgba(16, 140, 128, 0.10);
-}
+
 @media (max-width: 400px) {
   .prompt-copilot-modal {
     width: calc(100vw - 24px);
@@ -531,7 +532,7 @@ html[data-theme="light"] .assistant-chat-message-user {
 .assistant-actions { display: grid; gap: 10px; margin: 16px 0; min-width: 0; }
 .assistant-actions h3 { margin: 0; font-size: 15px; }
 .assistant-action-list { display: grid; gap: 12px; }
-.assistant-action-card { display: grid; gap: 10px; min-width: 0; padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-2); }
+.assistant-action-card { display: grid; gap: 10px; min-width: 0; padding: 14px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg-2); }
 .assistant-action-card h4 { font-size: 12px; color: var(--muted); margin: 12px 0 5px; }
 .assistant-action-card p { margin: 5px 0; }
 .assistant-action-card ul { padding-left: 20px; margin: 5px 0; overflow-wrap: anywhere; }
@@ -543,7 +544,7 @@ html[data-theme="light"] .assistant-chat-message-user {
 .assistant-action-checks { display: grid; gap: 10px; }
 .assistant-action-checks label { display: flex; align-items: flex-start; gap: 8px; line-height: 1.6; cursor: pointer; }
 .assistant-action-checks input { flex: 0 0 auto; margin-top: 5px; }
-.assistant-action-notice, .assistant-action-blocked { color: var(--warning, #d7a247); font-size: 13px; }
+.assistant-action-notice, .assistant-action-blocked { color: var(--warning); font-size: 13px; }
 .assistant-action-controls { flex-wrap: wrap; }
 .assistant-action-editor { display: grid; gap: 12px; border-top: 1px solid var(--line); padding-top: 12px; }
 .assistant-action-editor label { display: grid; gap: 6px; }
@@ -559,13 +560,17 @@ html[data-theme="light"] .assistant-chat-message-user {
 }
 .assistant-chat-run-counts { margin: 0; font-size: 12px; color: var(--muted); }
 .assistant-chat-knowledge { display: grid; gap: 8px; }
+.assistant-history-toggle { display: none; }
 .assistant-chat-history-label { font-size: 12px; margin: 8px 0 2px; color: var(--muted); }
 .assistant-chat-modal [hidden] { display: none !important; }
 .assistant-chat-modal button:focus-visible, .assistant-chat-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 @media (max-width: 640px) {
   .assistant-chat-modal { width: calc(100vw - 24px); height: calc(100dvh - 24px); max-height: calc(100dvh - 24px); padding: 12px; gap: 8px; }
   .assistant-chat-shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); gap: 8px; }
-  .assistant-chat-sidebar { max-height: 130px; padding: 6px 8px; gap: 4px; }
+  .assistant-history-heading { display: none; }
+  .assistant-chat-modal .assistant-history-toggle { display: inline-flex; }
+  .assistant-chat-sessions:not(.is-open) { display: none; }
+  .assistant-chat-sidebar { max-height: 160px; padding: 6px 8px; gap: 4px; }
   .assistant-chat-sessions { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
   .assistant-chat-history-label, .assistant-chat-sessions > .card-subtitle { grid-column: 1 / -1; }
   .assistant-chat-session { padding: 6px; gap: 4px; }
@@ -575,3 +580,27 @@ html[data-theme="light"] .assistant-chat-message-user {
   .assistant-chat-input { max-height: 90px; padding: 8px 10px; }
   .assistant-chat-modal .modal-copy { margin: 0; font-size: 12px; }
 }
+
+/* A reviewed suggestion gets the reading area, not a second editable form. */
+.assistant-plan-modal [hidden] { display: none !important; }
+.assistant-plan-modal.is-review { grid-template-rows: auto auto minmax(0, 1fr) auto; }
+@media (max-width: 640px) {
+  .assistant-plan-modal { max-height: calc(100dvh - 24px); gap: 8px; padding: 12px; }
+  .assistant-plan-modal .modal-copy { margin: 0; font-size: 12px; }
+  .assistant-plan-modal .assistant-plan-actions { display: flex; gap: 6px; }
+  .assistant-plan-actions .btn { width: auto; flex: 1 1 auto; }
+  .assistant-plan-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+.assistant-policy-settings { display: grid; gap: 10px; min-width: 0; border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 12px; }
+.assistant-policy-settings legend { font-weight: 700; }
+.assistant-policy-settings .field-help { margin: 0; }
+.assistant-business-details { margin-top: 5px; color: var(--muted); font-size: 12px; }
+.assistant-business-details summary { cursor: pointer; }
+
+.assistant-business-warning, .assistant-business-saved { padding: 8px 10px; margin: 0 0 8px; border-inline-start: 3px solid var(--warning); color: var(--text); }
+.assistant-business-saved { border-inline-start-color: var(--accent); }
+
+.assistant-original-reply > summary { padding: 5px 0; color: var(--accent); font-size: 13px; cursor: pointer; overflow-wrap: anywhere; }
+.assistant-original-reply > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.assistant-original-reply[open] > .assistant-chat-content { margin-top: 8px; }

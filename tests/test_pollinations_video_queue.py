@@ -1,4 +1,5 @@
 """用真实阶段、入队数据库和不联网的 HTTP 夹具验证视频交付。"""
+from video_fixture_support import MP4
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
@@ -32,11 +33,7 @@ KEY = "fixture-pollinations-credential-123456789"
 MODULE = "angemedia_gateway.services.pollinations_video_worker"
 
 
-def _box(kind, data):
-    return (8 + len(data)).to_bytes(4, "big") + kind + data
 
-
-MP4 = _box(b"ftyp", b"isom" + b"\0" * 4) + _box(b"moov", b"metadata") + _box(b"mdat", b"payload")
 
 
 class PollinationsVideoQueueTest(ActionWorkerFixture, unittest.TestCase):
@@ -97,6 +94,16 @@ class PollinationsVideoQueueTest(ActionWorkerFixture, unittest.TestCase):
         self.clock += timedelta(seconds=advance)
         return self.runtime.handle(self.stage(job, stage, attempt))["status"]
 
+    def assert_recovers_at_claim_expiry(self, job, stage, attempt, expected):
+        # Runtime timeout may be higher than the old fixture's fixed 1000 s.
+        # Validate both sides of the actual durable lease boundary, not wall-clock sleeps.
+        deadline = datetime.fromisoformat(get_job(job["id"])["claim_expires_at"])
+        self.assertEqual(deadline, self.clock + timedelta(seconds=max(120, float(C.HTTP_TIMEOUT) * 3 + 90)))
+        self.clock = deadline - timedelta(microseconds=1)
+        self.assertEqual(self.handle(job, stage, attempt), "inflight")
+        self.clock = deadline
+        self.assertEqual(self.handle(job, stage, attempt), expected)
+
     def test_async_acceptance_pending_download_and_asset_are_durable(self):
         self.upstream(self.accepted(), httpx.Response(200, json={"id": TASK, "status": "pending"}),
                       httpx.Response(200, json={"id": TASK, "status": "succeeded", "result_url": STATUS + "/result"}),
@@ -156,7 +163,7 @@ class PollinationsVideoQueueTest(ActionWorkerFixture, unittest.TestCase):
         self.assertEqual(self.handle(job, "video_submit", 1), "inflight")
         duplicate = self.stage(job, "video_submit", 1)
         self.assertEqual(LocalWorkerFailureRecovery().handle_duplicate(JobStageMessage(**duplicate)), "watchdog_pending")
-        self.assertEqual(self.handle(job, "video_submit", 1, advance=1000), "failed")
+        self.assert_recovers_at_claim_expiry(job, "video_submit", 1, "failed")
         self.assertEqual(get_job(job["id"])["error_code"], "pollinations_video_submit_unknown")
         self.assertEqual(len(self.calls), 1)
 
@@ -211,7 +218,7 @@ class PollinationsVideoQueueTest(ActionWorkerFixture, unittest.TestCase):
         self.assertEqual(get_job(job["id"])["error_code"], "pollinations_video_receipt_invalid")
         self.assertEqual(len(self.calls), 1)
 
-    def test_import_rollback_hides_file_until_the_same_attempt_commits(self):
+    def assert_import_rollback_hides_file_until_the_same_attempt_commits(self):
         self.upstream(self.video())
         job = self.submit()
         self.assertEqual(self.handle(job, "video_submit", 1), "scheduled")
@@ -220,9 +227,44 @@ class PollinationsVideoQueueTest(ActionWorkerFixture, unittest.TestCase):
         public = pollinations_video_file(job["id"])
         self.assertTrue(public.exists())
         self.assertFalse(pollinations_video_visible(public))
-        self.assertEqual(self.handle(job, "asset_import", 2, advance=1000), "succeeded")
+        self.assert_recovers_at_claim_expiry(job, "asset_import", 2, "succeeded")
         self.assertTrue(pollinations_video_visible(public))
+        self.assertEqual(self.handle(job, "asset_import", 2), "duplicate")
+        self.assertEqual(len(list_assets(job_id=job["id"])), 1)
         self.assertEqual(len(self.calls), 1)
+
+    def test_import_rollback_hides_file_until_the_same_attempt_commits(self):
+        self.assert_import_rollback_hides_file_until_the_same_attempt_commits()
+
+    def test_import_rollback_recovers_existing_file_after_remote_deadline(self):
+        with patch.object(C, "HTTP_TIMEOUT", 600):
+            self.assert_import_rollback_hides_file_until_the_same_attempt_commits()
+
+    def test_expired_import_with_corrupt_local_file_does_not_publish_or_retrieve(self):
+        with patch.object(C, "HTTP_TIMEOUT", 600):
+            self.upstream(self.video())
+            job = self.submit()
+            self.assertEqual(self.handle(job, "video_submit", 1), "scheduled")
+            with patch(f"{MODULE}.finalize_imported_video", side_effect=sqlite3.OperationalError("fixture busy")):
+                self.assertEqual(self.handle(job, "asset_import", 2), "recovery_pending")
+            public = pollinations_video_file(job["id"])
+            public.write_bytes(MP4[:-1])
+            self.assert_recovers_at_claim_expiry(job, "asset_import", 2, "failed")
+            self.assertFalse(pollinations_video_visible(public))
+            self.assertEqual(get_job(job["id"])["error_code"], "pollinations_video_read_failed")
+            self.assertEqual(list_assets(job_id=job["id"]), [])
+            self.assertEqual(len(self.calls), 1)
+
+    def test_expired_import_without_local_file_never_retrieves_upstream(self):
+        self.upstream(self.accepted(), httpx.Response(200, json={"id": TASK, "status": "succeeded", "result_url": STATUS + "/result"}))
+        job = self.submit()
+        self.assertEqual(self.handle(job, "video_submit", 1), "scheduled")
+        self.assertEqual(self.handle(job, "video_poll", 2, advance=7), "scheduled")
+        self.assertEqual(self.handle(job, "asset_import", 3, advance=1800), "failed")
+        current = get_job(job["id"])
+        self.assertEqual(current["error_code"], "pollinations_video_timeout")
+        self.assertEqual(list_assets(job_id=job["id"]), [])
+        self.assertEqual(len(self.calls), 2)
 
     def test_documented_rejections_have_distinct_diagnostics(self):
         statuses = ((401, "auth"), (402, "balance"), (403, "permission"), (429, "rate_limit"))

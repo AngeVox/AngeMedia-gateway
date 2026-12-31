@@ -1,6 +1,6 @@
 import { t } from '../../i18n.js';
 import { toast } from '../../components/toast.js';
-import { customProviderOperationModel, routeModelValue } from './catalog-state.js';
+import { customProviderOperationModel, selectedImageRoute } from './catalog-state.js';
 import { activeOperationName, operationSupportsSize } from './operation-capabilities.js';
 import { aspectRatioOverridesSize, buildOperationPayload } from './operation-payload.js';
 import { selectedSize } from './size-controls.js';
@@ -9,7 +9,6 @@ export function buildGenerationPayload({
   promptInput,
   sizeSelect,
   customSizeInput,
-  providerSelect,
   modelInput,
   operationValues = {},
   currentCatalogProviderId,
@@ -27,7 +26,7 @@ export function buildGenerationPayload({
   const catalogModel = catalogProviderId ? currentCatalogModel() : null;
   const customProvider = currentCustomProvider();
   const operationModel = catalogModel || customProviderOperationModel(customProvider);
-  if (catalogProviderId && !catalogModel) {
+  if (catalogProviderId && (!catalogModel || !selectedImageRoute(catalogModel, null, ''))) {
     toast(t('generateImage.modelRequired'), 'error');
     return null;
   }
@@ -52,16 +51,14 @@ export function buildGenerationPayload({
     Object.assign(payload, { size: sizeResult.value });
   }
 
+  const selector = selectedImageRoute(catalogModel, customProvider, modelInput.value);
+  if (selector) payload.model = selector;
   if (customProvider) {
-    payload.model = providerSelect.value;
     const provider_model = modelInput.value.trim() || customProvider.default_model || '';
     if (provider_model) payload['provider_model'] = provider_model;
     Object.assign(payload, operationPayload);
   } else if (catalogProviderId) {
-    payload.model = routeModelValue(catalogModel);
     Object.assign(payload, operationPayload);
-  } else if (modelInput.value.trim()) {
-    payload.model = modelInput.value.trim();
   }
 
   return { payload, prompt };

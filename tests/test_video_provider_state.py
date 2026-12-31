@@ -1,4 +1,5 @@
 """真实任务链路区分本地失败与服务方事实，兼容读取不能绕开正式worker。"""
+from video_fixture_support import MP4
 import asyncio
 from contextlib import closing
 import json
@@ -20,13 +21,14 @@ from angemedia_gateway.services.video_polling import stored_provider_status
 
 class VideoStateFixture(ActionWorkerFixture):
     def submitted(self):
-        action=self.video_action();job=self.job(action);runtime=self.video_runtime()
+        action=self.video_action();job=self.job(action)
+        self.receipt = 'action-' + job['id'];runtime=self.video_runtime(receipt=self.receipt)
         self.assertEqual(runtime.handle(self.message(job['id']))['status'],'scheduled')
         return action,get_job(job['id']),runtime
 
     def task(self):
         with closing(db_connect()) as conn:
-            row=conn.execute("SELECT * FROM video_tasks WHERE task_id='action-video-task'").fetchone()
+            row=conn.execute("SELECT * FROM video_tasks WHERE task_id=?",(self.receipt,)).fetchone()
         return dict(row) if row else None
 
     def reader(self):
@@ -35,7 +37,7 @@ class VideoStateFixture(ActionWorkerFixture):
         return provider,download
 
     def observe(self,provider,download):
-        return asyncio.run(get_video('action-video-task',agnes_video_provider=provider,localize_video_result_func=download))
+        return asyncio.run(get_video(self.receipt,agnes_video_provider=provider,localize_video_result_func=download))
 
 
 class VideoProviderStateTest(VideoStateFixture,unittest.TestCase):
@@ -73,15 +75,18 @@ class VideoProviderStateTest(VideoStateFixture,unittest.TestCase):
         self.assertEqual(current['error_code'],'video_asset_import_failed')
 
     def test_local_import_errors_keep_completed_provider_result_and_never_resubmit(self):
-        for error,code in ((VideoResultMissingUrl('missing'),'video_result_missing_url'),
-                           (ValueError('unsafe'),'video_asset_url_rejected')):
+        for error,code,outcome,job_status in ((VideoResultMissingUrl('missing'),'video_result_not_ready','scheduled','running'),
+                           (ValueError('unsafe'),'video_asset_url_rejected','failed','failed')):
             with self.subTest(code=code):
                 _,job,runtime=self.submitted();runtime.handle(self.message(job['id']));worker=runtime.registry.get('asset_import').__self__
+                original_message = self.message(job['id'])
                 with patch.object(worker.asset_importer,'import_completed',new=AsyncMock(side_effect=error)):
-                    self.assertEqual(runtime.handle(self.message(job['id']))['status'],'failed')
+                    self.assertEqual(runtime.handle(original_message)['status'],outcome)
                 current=get_job(job['id']);self.assertEqual(current['error_code'],code);self.assertEqual(current['provider_status'],'completed')
-                self.assertEqual(self.task()['status'],'completed');self.assertEqual(recovery_state(current),'existing_task_unresolved')
-                self.assertIn(runtime.handle(self.message(job['id']))['status'],{'duplicate','terminal'})
+                self.assertEqual(self.task()['status'],'completed');self.assertEqual(current['status'],job_status)
+                if job_status == 'failed':
+                    self.assertEqual(recovery_state(current),'existing_task_unresolved')
+                self.assertIn(runtime.handle(original_message)['status'],{'duplicate','terminal','stale'})
         self.assertEqual([row[0] for row in self.calls].count('submit'),2)
 
     def test_import_poll_failure_and_exhausted_download_preserve_real_observation(self):
@@ -110,7 +115,7 @@ class VideoProviderStateTest(VideoStateFixture,unittest.TestCase):
                 _,job,runtime=self.submitted()
                 if stage=='asset_import':runtime.handle(self.message(job['id']))
                 worker=runtime.registry.get(stage).__self__
-                with patch.object(worker.executor,'poll',new=AsyncMock(return_value=VideoPollResult('action-video-task',status,error_message='Bearer fixture-secret'))):
+                with patch.object(worker.executor,'poll',new=AsyncMock(return_value=VideoPollResult(self.receipt,status,error_message='Bearer fixture-secret'))):
                     self.assertEqual(runtime.handle(self.message(job['id']))['status'],'failed')
                 current=get_job(job['id']);self.assertEqual(current['provider_status'],status);self.assertEqual(self.task()['status'],status)
                 self.assertEqual(json.loads(current['output_json'])['provider_status'],status)
@@ -118,7 +123,7 @@ class VideoProviderStateTest(VideoStateFixture,unittest.TestCase):
 
     def test_observation_and_local_failure_roll_back_together_when_persistence_fails(self):
         _,job,runtime=self.submitted();before=self.task();worker=runtime.registry.get('video_poll').__self__
-        with patch.object(worker.executor,'poll',new=AsyncMock(return_value=VideoPollResult('action-video-task','failed'))),patch('angemedia_gateway.services.video_job_worker.upsert_video_task',side_effect=RuntimeError('database failure')):
+        with patch.object(worker.executor,'poll',new=AsyncMock(return_value=VideoPollResult(self.receipt,'failed'))),patch('angemedia_gateway.services.video_job_worker.upsert_video_task',side_effect=RuntimeError('database failure')):
             with self.assertRaises(RuntimeError):runtime.handle(self.message(job['id']))
         current=get_job(job['id']);self.assertEqual(current['status'],'running');self.assertEqual(current['provider_status'],'queued')
         self.assertEqual(self.task(),before)
@@ -171,7 +176,7 @@ class LegacyVideoObservationTest(VideoStateFixture,unittest.IsolatedAsyncioTestC
         response=await service.refresh(job['id']);current=get_job(job['id'])
         self.assertEqual(response['refresh_status'],'download_pending');self.assertEqual(current['provider_status'],'completed')
         self.assertEqual(current['status'],'running');self.assertNotIn('fixture-download-secret',repr(current))
-        file=self.output/'legacy.mp4';file.write_bytes(b'video')
+        file=self.output/'legacy.mp4';file.write_bytes(MP4)
         downloader.side_effect=None;downloader.return_value={'status':'completed','video_url':'/generated/legacy.mp4','local_path':str(file),'localized':True}
         result=await service.refresh(job['id']);self.assertEqual(result['status'],'succeeded');self.assertEqual(result['provider_status'],'completed')
 

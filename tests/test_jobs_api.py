@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from PIL import Image
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -348,11 +350,15 @@ class JobsApiDetailTest(_JobsApiTestBase):
             error_message="Bearer secret-token-123456789",
             detail={"signed_url": "https://x.test/a.png?token=secret"},
         )
+        image_path = self._output_dir / "a.png"
+        with Image.new("RGB", (4, 4), "blue") as image:
+            image.save(image_path, "PNG")
         save_asset(
             id="asset-1",
             filename="a.png",
             storage_area="output",
             relative_path="a.png",
+            size=image_path.stat().st_size,
             url_path="/generated/a.png",
             media_type="image",
             source="generated",
@@ -384,6 +390,21 @@ class JobsApiDetailTest(_JobsApiTestBase):
         self.assertNotIn("am-secret-token-123456", body)
         self.assertNotIn("secret-token-123456789", body)
         self.assertNotIn("token=secret", body)
+
+        # A truncated output must not erase the job's execution record or advertise a bad link.
+        image_path.write_bytes(b"")
+        unavailable = self.client.get(f"/v1/admin/jobs/{job['id']}")
+        self.assertEqual(unavailable.status_code, 200, unavailable.text)
+        damaged = unavailable.json()["data"]
+        self.assertEqual(damaged["status"], data["status"])
+        self.assertEqual(damaged["events"], data["events"])
+        self.assertEqual(damaged["attempts"], data["attempts"])
+        self.assertEqual(len(damaged["assets"]), 1)
+        self.assertEqual(damaged["assets"][0]["id"], "asset-1")
+        self.assertIsNone(damaged["assets"][0]["url_path"])
+        self.assertEqual(damaged["assets"][0]["delivery_status"], "unavailable")
+        self.assertEqual(damaged["generation"]["status"], data["generation"]["status"])
+        self.assertIsNone(damaged["generation"]["result_url"])
 
     def test_stream_returns_safe_detail_event_for_tracker(self) -> None:
         """SSE tracker endpoint 返回安全 job detail，不泄露 raw/signed/local 字段。"""
@@ -460,20 +481,47 @@ class JobsApiCleanupTest(_JobsApiTestBase):
 
     def test_cleanup_requires_admin_session(self) -> None:
         job = self.create_test_job(status="failed")
-        resp = self.client.post("/v1/admin/jobs/cleanup", json={"job_ids": [job["id"]]})
+        resp = self.client.post("/v1/admin/jobs/cleanup/preview", json={"job_ids": [job["id"]]})
         self.assertEqual(resp.status_code, 401)
 
     def test_gateway_key_cannot_cleanup_jobs(self) -> None:
         job = self.create_test_job(status="failed")
-        resp = self.client.post("/v1/admin/jobs/cleanup", json={"job_ids": [job["id"]]}, headers=self.headers)
+        resp = self.client.post("/v1/admin/jobs/cleanup/preview", json={"job_ids": [job["id"]]}, headers=self.headers)
         self.assertEqual(resp.status_code, 403)
 
     def test_cleanup_requires_confirmation_phrase(self) -> None:
         job = self.create_test_job(status="failed")
         self.login_admin()
         resp = self.client.post("/v1/admin/jobs/cleanup", json={"job_ids": [job["id"]]})
-        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.status_code, 422)
         self.assertIn("confirm", resp.text)
+
+    def test_cleanup_preview_cancel_and_normal_job_cancel_are_distinct_http_routes(self) -> None:
+        from angemedia_gateway.db.connection import db_connect
+
+        terminal = self.create_test_job(status="failed")
+        queued = self.create_test_job(status="queued", stage="image_generate")
+        self.login_admin()
+        preview = self.client.post("/v1/admin/jobs/cleanup/preview", json={"job_ids": [terminal["id"]]})
+        self.assertEqual(preview.status_code, 200)
+        ticket = preview.json()
+        payload = {"preview_id": ticket["data"]["preview_id"]}
+        headers = {"X-AngeMedia-Action-CSRF": ticket["csrf_token"]}
+        path = "/v1/admin/jobs/cleanup/cancel"
+        first = self.client.post(path, json=payload, headers=headers)
+        self.assertEqual(first.status_code, 200, first.json().get("detail", {}).get("code"))
+        self.assertEqual(first.json(), {"ok": True})
+        with db_connect() as conn:
+            consumed = conn.execute("SELECT consumed FROM cleanup_previews WHERE kind='jobs'").fetchone()[0]
+        self.assertEqual(consumed, 1)
+        replay = self.client.post(path, json=payload, headers=headers)
+        self.assertEqual(replay.status_code, 409)
+        self.assertEqual(replay.json()["detail"]["code"], "cleanup_preview_unavailable")
+        self.assertEqual(self.client.get(f"/v1/admin/jobs/{terminal['id']}").status_code, 200)
+        normal = self.client.post(f"/v1/admin/jobs/{queued['id']}/cancel", json={"job_version": queued["version"]})
+        self.assertEqual(normal.status_code, 200, normal.json().get("detail", {}).get("code"))
+        self.assertEqual(normal.json()["data"]["status"], "canceled")
+        self.assertTrue(normal.json()["changed"])
 
     def test_cleanup_terminal_job_removes_bookkeeping_but_preserves_asset(self) -> None:
         from angemedia_gateway.state import append_job_event, create_job_attempt, save_asset
@@ -494,7 +542,12 @@ class JobsApiCleanupTest(_JobsApiTestBase):
             job_id=job["id"],
         )
         self.login_admin()
-        resp = self.client.post("/v1/admin/jobs/cleanup", json={"job_ids": [job["id"]], "confirm": "CLEAN"})
+        preview = self.client.post("/v1/admin/jobs/cleanup/preview", json={"job_ids": [job["id"]]})
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertEqual(preview.json()["data"]["job_ids"], [job["id"]])
+        resp = self.client.post("/v1/admin/jobs/cleanup",
+            json={"preview_id": preview.json()["data"]["preview_id"], "confirm": "CLEAN"},
+            headers={"X-AngeMedia-Action-CSRF": preview.json()["csrf_token"]})
         self.assertEqual(resp.status_code, 200, resp.text)
         data = resp.json()["data"]
         self.assertEqual(data["deleted_jobs"], 1)
@@ -512,7 +565,14 @@ class JobsApiCleanupTest(_JobsApiTestBase):
         queued = self.create_test_job(status="queued")
         failed = self.create_test_job(status="failed")
         self.login_admin()
-        resp = self.client.post("/v1/admin/jobs/cleanup", json={"job_ids": [queued["id"], failed["id"]], "confirm": "CLEAN"})
+        rejected = self.client.post("/v1/admin/jobs/cleanup/preview", json={"job_ids": [queued["id"], failed["id"]]})
+        self.assertEqual(rejected.status_code, 409, rejected.text)
+        self.assertEqual(self.client.get(f"/v1/admin/jobs/{failed['id']}").status_code, 200)
+        preview = self.client.post("/v1/admin/jobs/cleanup/preview", json={"job_ids": [failed["id"]]})
+        self.assertEqual(preview.status_code, 200, preview.text)
+        resp = self.client.post("/v1/admin/jobs/cleanup",
+            json={"preview_id": preview.json()["data"]["preview_id"], "confirm": "CLEAN"},
+            headers={"X-AngeMedia-Action-CSRF": preview.json()["csrf_token"]})
         self.assertEqual(resp.status_code, 200, resp.text)
         self.assertEqual(resp.json()["data"]["deleted_jobs"], 1)
         self.assertEqual(self.client.get(f"/v1/admin/jobs/{queued['id']}").status_code, 200)

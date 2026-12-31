@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from contextlib import closing
 from typing import Any
 
 import sqlite3
 
-from ..db.connection import db_connect, db_transaction
+from ..db.connection import db_transaction
 
 CONFIRM_PHRASE = "CLEAN_OLD_RECORDS"
 TERMINAL_JOB_STATUSES = ("succeeded", "failed", "canceled")
@@ -37,19 +36,8 @@ def normalize_retention_request(payload: dict[str, Any] | None) -> dict[str, Any
 
 def retention_preview(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     policy = normalize_retention_request(payload)
-    with closing(db_connect()) as conn:
+    with db_transaction() as conn:
         return _build_preview(conn, policy)
-
-
-def retention_cleanup(payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    data = payload or {}
-    if str(data.get("confirm") or "").strip() != CONFIRM_PHRASE:
-        raise RetentionPolicyError("confirm_required", "confirm")
-    policy = normalize_retention_request(data)
-    with db_transaction(immediate=True) as conn:
-        before = _build_preview(conn, policy)
-        deleted = _delete_candidates(conn, policy)
-    return {**before, "deleted": deleted}
 
 
 def _bounded_int(value: Any, field: str, minimum: int, maximum: int) -> int:
@@ -81,28 +69,14 @@ def _build_preview(conn: sqlite3.Connection, policy: dict[str, Any]) -> dict[str
     }
 
 
-def _delete_candidates(conn: sqlite3.Connection, policy: dict[str, Any]) -> dict[str, int]:
-    job_ids = _candidate_job_ids(conn, policy)
-    session_ids = _candidate_session_ids(conn, policy)
-    job_counts = _delete_job_records(conn, job_ids)
-    assistant_counts = _delete_assistant_records(conn, session_ids)
-    return {
-        **job_counts,
-        **assistant_counts,
-        "assets_deleted": 0,
-        "media_files_deleted": 0,
-    }
-
-
 def _candidate_job_ids(conn: sqlite3.Connection, policy: dict[str, Any]) -> list[str]:
     if not policy["include_jobs"]:
         return []
-    placeholders = ",".join("?" for _ in TERMINAL_JOB_STATUSES)
     rows = conn.execute(
         "SELECT id FROM jobs "
-        f"WHERE status IN ({placeholders}) AND updated_at < ? "
+        "WHERE status IN ('succeeded','failed','canceled') AND updated_at < ? "
         "ORDER BY updated_at ASC, created_at ASC, id ASC LIMIT ?",
-        (*TERMINAL_JOB_STATUSES, policy["cutoff"], policy["limit"]),
+        (policy["cutoff"], policy["limit"]),
     ).fetchall()
     return [str(row["id"]) for row in rows]
 
@@ -111,7 +85,9 @@ def _candidate_session_ids(conn: sqlite3.Connection, policy: dict[str, Any]) -> 
     if not policy["include_assistant_sessions"]:
         return []
     rows = conn.execute(
-        "SELECT id FROM assistant_sessions WHERE updated_at < ? "
+        "SELECT id FROM assistant_sessions s WHERE updated_at < ? "
+        "AND NOT EXISTS(SELECT 1 FROM assistant_runs r WHERE r.session_id=s.id AND r.status IN ('queued','running','paused')) "
+        "AND NOT EXISTS(SELECT 1 FROM assistant_session_leases l WHERE l.session_id=s.id AND l.run_id IS NOT NULL) "
         "ORDER BY updated_at ASC, created_at ASC, id ASC LIMIT ?",
         (policy["cutoff"], policy["limit"]),
     ).fetchall()
@@ -134,26 +110,6 @@ def _count_assistant_records(conn: sqlite3.Connection, session_ids: list[str]) -
         "sessions": len(session_ids),
         "messages": _count_by_ids(conn, "assistant_messages", "session_id", session_ids),
         "runs": _count_by_ids(conn, "assistant_runs", "session_id", session_ids),
-    }
-
-
-def _delete_job_records(conn: sqlite3.Connection, job_ids: list[str]) -> dict[str, int]:
-    if not job_ids:
-        return {
-            "deleted_jobs": 0,
-            "deleted_events": 0,
-            "deleted_attempts": 0,
-            "deleted_dispatches": 0,
-            "unlinked_assets": 0,
-            "unlinked_generations": 0,
-        }
-    return {
-        "unlinked_assets": _update_null_by_ids(conn, "assets", "job_id", job_ids),
-        "unlinked_generations": _update_null_by_ids(conn, "generations", "job_id", job_ids),
-        "deleted_events": _delete_by_ids(conn, "job_events", "job_id", job_ids),
-        "deleted_attempts": _delete_by_ids(conn, "job_attempts", "job_id", job_ids),
-        "deleted_dispatches": _delete_by_ids(conn, "job_dispatches", "job_id", job_ids),
-        "deleted_jobs": _delete_by_ids(conn, "jobs", "id", job_ids),
     }
 
 
@@ -182,8 +138,3 @@ def _count_by_ids(conn: sqlite3.Connection, table: str, column: str, ids: list[s
 def _delete_by_ids(conn: sqlite3.Connection, table: str, column: str, ids: list[str]) -> int:
     placeholders = ",".join("?" for _ in ids)
     return int(conn.execute(f"DELETE FROM {table} WHERE {column} IN ({placeholders})", ids).rowcount)
-
-
-def _update_null_by_ids(conn: sqlite3.Connection, table: str, column: str, ids: list[str]) -> int:
-    placeholders = ",".join("?" for _ in ids)
-    return int(conn.execute(f"UPDATE {table} SET {column}=NULL WHERE {column} IN ({placeholders})", ids).rowcount)

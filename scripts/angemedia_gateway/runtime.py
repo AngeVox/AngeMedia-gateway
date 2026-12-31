@@ -10,12 +10,13 @@ from pathlib import Path
 from typing import Annotated, Any, Optional
 
 from fastapi import Cookie, Header, HTTPException, Query, Request, UploadFile
+from .security import hash_token
 from .security import admin_session_context
 from .services.studio_assets import check_studio_revision
 
 from . import config as C
 from .adapters.agnes_video import AgnesVideoProvider
-from .media import cleanup_controlled_download_tmp_dir, verify_download_tmp_os_replace_ready
+from .media import verify_download_tmp_os_replace_ready
 from .providers.image.registry import build_providers
 from .providers.runtime_config import resolve_provider_runtime_config
 from .db.schema import init_db
@@ -38,7 +39,6 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 C.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 C.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-cleanup_controlled_download_tmp_dir()
 verify_download_tmp_os_replace_ready()
 
 init_db()
@@ -113,7 +113,7 @@ def gateway_key_matches(authorization: Optional[str], x_api_key: Optional[str]) 
     return _legacy_gateway_key_matches(token)
 
 
-async def require_auth(
+def require_auth(
     request: Request,
     am_admin_session: Optional[str] = Cookie(None),
     authorization: Optional[str] = Header(None),
@@ -121,7 +121,7 @@ async def require_auth(
     x_studio_session_context: Annotated[str | None, Header(alias="X-Studio-Session-Context")] = None,
     x_studio_revision: Annotated[str | None, Header(alias="X-Studio-Revision")] = None,
 ) -> None:
-    """校验普通 API 访问权限。"""
+    """校验普通 API 访问权限。同步 FastAPI 依赖在线程中读写 SQLite。"""
     token, conflict = _request_gateway_token(authorization, x_api_key)
     if conflict:
         raise HTTPException(status_code=401, detail="缺少或无效的网关访问密钥")
@@ -137,12 +137,16 @@ async def require_auth(
                     log.warning("API 模式 API Key last_used update skipped: key_id=%s", record["id"])
             except Exception:
                 log.warning("API 模式 API Key last_used update failed: key_id=%s", record["id"])
+            request.state.gateway_principal = "key:" + record["id"]
             return
     if _legacy_gateway_key_matches(token):
+        request.state.gateway_principal = "legacy:" + hash_token(token)
         return
-    if get_admin_session(am_admin_session or "") is not None:
+    session = get_admin_session(am_admin_session or "")
+    if session is not None:
         check_admin_session_context(am_admin_session or "", x_studio_session_context)
         check_studio_revision(x_studio_revision)
+        request.state.gateway_principal = "session:" + session["username"]
         return
     raise HTTPException(status_code=401, detail="缺少或无效的网关访问密钥")
 

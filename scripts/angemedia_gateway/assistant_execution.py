@@ -45,6 +45,18 @@ class RunExecution:
         """模型或工具每次外部调用前占位；取消/失租后禁止发起下一次调用。"""
         await self._call(self.repository.reserve_call, kind)
 
+    async def reserve_web_search(self, query: str, *, blocked: bool = False) -> bool:
+        return await self._call(self.repository.reserve_web_search, query, blocked)
+
+    async def reserve_diagnostic(self, tool: str, provider_id: str) -> bool:
+        return await self._call(self.repository.reserve_diagnostic, tool, provider_id)
+
+    async def record_business_scope(self, scope: str) -> None:
+        await self._call(self.repository.record_business_scope, scope)
+
+    async def web_search_observation(self) -> dict | None:
+        return await self._call(self.repository.web_search_observation)
+
     async def publish_message(self, role: str, content: str):
         return await self._call(self.repository.publish_message, role, content)
 

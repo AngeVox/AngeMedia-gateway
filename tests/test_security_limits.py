@@ -1,5 +1,6 @@
 """下载 / 上传大小限制纯函数测试。"""
 from __future__ import annotations
+from image_fixture_support import PNG
 
 import tempfile
 import sys
@@ -142,7 +143,7 @@ class FetchPublicRemoteMediaTest(IsolatedAsyncioTestCase):
     async def test_maybe_to_b64_uses_conservative_download_limit(self) -> None:
         result = {"data": [{"url": "https://cdn.example.com/image.png"}]}
         with patch("angemedia_gateway.media.fetch_public_remote_media", new_callable=AsyncMock) as mock_fetch:
-            mock_fetch.return_value = (b"image-bytes", "image/png", "https://cdn.example.com/image.png")
+            mock_fetch.return_value = (PNG, "image/png", "https://cdn.example.com/image.png")
             converted = await maybe_to_b64(result, "b64_json")
 
         self.assertIn("b64_json", converted["data"][0])

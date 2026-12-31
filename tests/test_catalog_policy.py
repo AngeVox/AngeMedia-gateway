@@ -122,7 +122,7 @@ class VideoDefaultPolicyApiTest(unittest.TestCase):
         catalog = load_provider_catalog()
         service = ProviderRuntimeConfigService()
         reordered = replace(catalog, models=tuple(reversed(catalog.models)))
-        self.assertEqual(service._default_model("agnes_video", reordered), VideoRequest(prompt="x").model)
+        self.assertEqual(service.default_model("agnes_video", reordered), VideoRequest(prompt="x").model)
 
 
 @unittest.skipUnless(shutil.which("node"), "需要Node执行前端模块")

@@ -121,16 +121,20 @@ class MaintenanceRetentionApiTest(unittest.TestCase):
             "/v1/admin/maintenance/retention/clean",
             json={"older_than_days": 30, "confirm": "CLEAN"},
         )
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.json()["detail"]["error"], "confirm_required")
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("preview_id", response.text)
 
     def test_retention_clean_deletes_records_without_deleting_assets_or_active_jobs(self) -> None:
         seeded = self._seed_records()
         self.login_admin()
 
+        preview = self.client.post("/v1/admin/maintenance/retention/preview", json={"older_than_days": 30, "limit": 100})
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertEqual(preview.json()["data"]["job_ids"], [seeded["old_job"]])
         response = self.client.post(
             "/v1/admin/maintenance/retention/clean",
-            json={"older_than_days": 30, "limit": 100, "confirm": CONFIRM_PHRASE},
+            json={"preview_id": preview.json()["data"]["preview_id"], "confirm": CONFIRM_PHRASE},
+            headers={"X-AngeMedia-Action-CSRF": preview.json()["csrf_token"]},
         )
         self.assertEqual(response.status_code, 200, response.text)
         deleted = response.json()["data"]["deleted"]

@@ -38,7 +38,9 @@ def ensure_default_admin_user() -> None:
     """Create the first admin user when the DB has no admin users."""
 
     username = os.getenv("ADMIN_USERNAME", "admin").strip() or "admin"
-    with closing(db_connect()) as conn:
+    # The empty-table check and first insert must share a writer transaction.
+    # Concurrent starts must neither create another account nor replace credentials.
+    with db_transaction(immediate=True) as conn:
         row = conn.execute("SELECT username FROM admin_users LIMIT 1").fetchone()
         if row is not None:
             return

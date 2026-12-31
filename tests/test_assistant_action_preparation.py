@@ -114,11 +114,50 @@ class ActionPreparationTest(ActionFixture, unittest.TestCase):
         self.assert_code('invalid_action_request', self.propose, request={'prompt': 'private-prompt', 'model': 'kolors', 'confirmed': True})
         self.assert_code('action_provider_not_found', self.propose, request={'prompt': 'private-prompt', 'model': 'custom:missing'})
 
+    def test_catalog_operation_field_diagnostic_is_structured_and_safe(self):
+        from angemedia_gateway.assistant_action_contract import ActionError, IMAGE_OPERATION_FIELD_ERROR, safe_proposal_error_detail
+        from angemedia_gateway.services.image_execution import InvalidImageRequest
+        for selector in ('agnes-2-5', 'agnes-2.5', 'agnes-image-2.5-flash'):
+            request = {'prompt': '帆船明信片', 'model': selector, 'output_format': 'png'}
+            with self.assertRaises(InvalidImageRequest):
+                ImageJobAdmissionService().prepare(ImageRequest.model_validate(request))
+            with self.assertRaises(ActionError) as actual:
+                self.propose(request=request)
+            self.assertEqual(actual.exception.code, IMAGE_OPERATION_FIELD_ERROR)
+            expected = {'model_id': 'agnes-2-5', 'operation': 'text_to_image', 'field': 'output_format', 'reason': 'unsupported'}
+            self.assertEqual(actual.exception.detail, expected)
+            self.assertEqual(safe_proposal_error_detail({'code': IMAGE_OPERATION_FIELD_ERROR, 'detail': expected}), expected)
+            self.assertIsNone(safe_proposal_error_detail({'code': IMAGE_OPERATION_FIELD_ERROR, 'detail': {**expected, 'field': 'private-token'}}))
+            request.pop('output_format')
+            self.assertEqual(self.propose(request=request)['review']['routes'][0]['model'], 'agnes-image-2.5-flash')
+        self.assertEqual(self.counts(), (0, 0, 0))
+
     def test_db_path_scope_is_independent_of_global_default(self):
         action = self.propose()
         other = self.temp / 'unused-default.db'
         with patch.object(C, 'DB_FILE', other):
             self.assertTrue(self.confirm(action)['created'])
+        self.assertFalse(other.exists())
+
+    def test_admission_secret_validation_uses_supplied_transaction(self):
+        from angemedia_gateway.db.connection import db_transaction
+        from angemedia_gateway.execution_text import UnsafeExecutionText
+        from angemedia_gateway.services.job_admission import JobAdmissionService
+
+        fixture='scope-specific-fixture-credential'
+        prepared=ImageJobAdmissionService().prepare(ImageRequest(prompt='draw '+fixture,model='kolors'))
+        other=self.temp/'unused-default.db'
+        with patch.object(C,'DB_FILE',other):
+            with db_transaction(immediate=True,path=self.service.db_path) as conn:
+                # Uncommitted credential is visible to the passed connection, not to
+                # another connection. The explicit DB must remain authoritative.
+                conn.execute("INSERT OR REPLACE INTO config(key,value,updated_at) VALUES(?,?,?)",
+                    ('ANGE_LLM_API_KEY',fixture,'2026-12-31T00:00:00+00:00'))
+                with self.assertRaises(UnsafeExecutionText) as caught:
+                    JobAdmissionService().admit(**prepared.arguments(),conn=conn)
+                self.assertNotIn(fixture,str(caught.exception))
+                for table in ('jobs','job_dispatches','image_execution_payloads'):
+                    self.assertEqual(conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0],0)
         self.assertFalse(other.exists())
 
     def test_all_fallback_targets_are_reviewed_and_unknown_target_needs_acknowledgement(self):

@@ -28,25 +28,45 @@ from ..media_execution_scope import current_execution_scope, require_execution_t
 from ..reference_images import validate_gateway_image_reference
 from ..schemas import VideoRequest
 from ..security import validate_provider_external_id, validate_task_id
+from ..video_delivery import COMPLETED_PROVIDER_STATUSES, VideoDeliveryPending, remote_output_url, video_result_state
 from ..video_models import agnes_video_profile, is_agnes_video_modern
 from ..providers.reference_delivery import BASE64, PUBLIC_URL, RELAY_REQUIRED, prepare_builtin_reference
 from ..providers.reference_relay import prepare_reference_with_configured_relay
 
 
-def _submit_task_id(data: dict[str, Any]) -> Any:
-    return data.get("video_id") or data.get("task_id") or data.get("id")
-
-
-def _is_submit_queue_full(response: httpx.Response) -> bool:
-    """只采信 Agnes 提交接口明确返回的业务码；有任务号时保留提交未确认。"""
+def _receipt_id(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
     try:
-        body = safe_json_response(response, provider="agnes_video", operation="submit")
-    except ProviderProtocolError:
+        return validate_provider_external_id(value)
+    except ValueError:
+        return None
+
+
+def _has_submit_receipt(data: Any) -> bool:
+    """任何看似任务回执的字段都阻止把提交归类为明确未受理。"""
+    if not isinstance(data, dict):
         return False
-    if not isinstance(body, dict) or body.get("code") != "video_queue_full" or _submit_task_id(body):
-        return False
-    data = body.get("data")
-    return not (isinstance(data, dict) and _submit_task_id(data))
+    sources = (data, data.get("data"), data.get("error"))
+    return any(isinstance(source, dict) and any(source.get(key) for key in
+               ("video_id", "task_id", "id")) for source in sources)
+
+
+def _submit_business_code(data: Any) -> str | None:
+    """只识别有明确语义的业务码，不传播渠道响应的任意内容。"""
+    if isinstance(data, dict):
+        for source in (data, data.get("error")):
+            if isinstance(source, dict) and source.get("code") in ("video_queue_full", "model_not_found"):
+                return source["code"]
+    return None
+
+
+def _unresolved_receipt(status_code: int | None = None) -> BackendUnavailable:
+    status = f" HTTP {status_code}" if status_code is not None else ""
+    error = BackendUnavailable(f"agnes_video submit:{status} receipt present but query identity unresolved",
+                               status_code=status_code, error_category="video_receipt_unresolved")
+    error.request_committed = True
+    return error
 
 
 class AgnesVideoError(BackendUnavailable):
@@ -219,7 +239,7 @@ class AgnesVideoProvider:
             },
         )
 
-        return self.normalize_submit(data)
+        return self.normalize_submit(data, model_name=req.model)
 
     async def poll_task(self, task_id: str, model_name: str | None = None) -> dict[str, Any]:
         require_execution_target('agnes_video', model_name, operation='followup')
@@ -241,7 +261,7 @@ class AgnesVideoProvider:
                 headers={"Authorization": f"Bearer {api_key}"},
             )
         except BackendUnavailable as exc:
-            if exc.status_code not in {400, 404, 405, 422}:
+            if is_agnes_video_modern(model_name) or exc.status_code not in {400, 404, 405, 422}:
                 raise
             try:
                 legacy_task_id = validate_task_id(external_id)
@@ -254,11 +274,11 @@ class AgnesVideoProvider:
                 headers={"Authorization": f"Bearer {api_key}"},
             )
 
-        return self.normalize_poll(data, external_id)
+        return self.normalize_poll(data, external_id, model_name=model_name)
 
     async def generate_video(self, req: VideoRequest) -> dict[str, Any]:
         submit = await self.submit_task(req)
-        task_id = submit.get("task_id") or submit.get("id")
+        task_id = submit.get("video_id") if is_agnes_video_modern(req.model) else submit.get("task_id")
         if not task_id:
             raise ProviderProtocolError("agnes_video submit failed: missing task_id")
 
@@ -274,9 +294,12 @@ class AgnesVideoProvider:
             require_execution_target('agnes_video', model_name, operation='followup')
             result = await self.poll_task(task_id, model_name=model_name)
             status = str(result.get("status", "")).lower()
-            if status in {"completed", "succeeded", "success", "done"}:
+            decision = video_result_state(status, result.get("video_url"))
+            if decision == "completed":
                 return result
-            if status in {"failed", "error", "cancelled"}:
+            if decision == "output_pending":
+                raise VideoDeliveryPending(status)
+            if decision == "failed":
                 safe_status = str(status or "unknown")[:64]
                 raise ProviderTaskFailed(f"agnes_video task failed: {safe_status}", provider_status=safe_status)
 
@@ -294,8 +317,8 @@ class AgnesVideoProvider:
         return await self._read_json(method, url, operation=operation, timeout=self.timeout, **kwargs)
 
     async def _read_json(self, method: str, url: str, *, operation: str, timeout: float, **kwargs: Any) -> dict[str, Any]:
-        # 仅提交阶段的 503 需要先读取业务码，再归类为失败。
-        statuses = (200, 201, 202, 503) if operation == "submit" else (200, 201, 202)
+        # 提交响应可能携带回执；先分类，不把带回执的 4xx/5xx 当作可安全重投。
+        statuses = range(200, 600) if operation == "submit" else (200, 201, 202)
         async with provider_client(timeout=timeout, provider_id=self.name) as client:
             response = await request_with_provider_errors(
                 client,
@@ -306,9 +329,19 @@ class AgnesVideoProvider:
                 ok_statuses=statuses,
                 **kwargs,
             )
-        if operation == "submit" and response.status_code == 503:
-            if _is_submit_queue_full(response):
+        if operation == "submit" and response.status_code not in (200, 201, 202):
+            try:
+                body = safe_json_response(response, provider=self.name, operation=operation)
+            except ProviderProtocolError:
+                body = None
+            if _has_submit_receipt(body):
+                raise _unresolved_receipt(response.status_code)
+            code = _submit_business_code(body)
+            if response.status_code == 503 and code == "video_queue_full":
                 raise ProviderQueueFull("Agnes video queue is full", status_code=response.status_code)
+            if code == "model_not_found" and response.status_code in (404, 503):
+                raise BackendUnavailable("agnes_video submit: model_not_found",
+                                         status_code=response.status_code, error_category="model_unavailable")
             raise normalize_http_status(response, provider=self.name, operation=operation)
         return require_mapping(
             safe_json_response(response, provider=self.name, operation=operation),
@@ -317,31 +350,59 @@ class AgnesVideoProvider:
         )
 
     @staticmethod
-    def normalize_submit(data: dict[str, Any]) -> dict[str, Any]:
-        task_id = _submit_task_id(data)
+    def normalize_submit(data: dict[str, Any], model_name: str | None = None) -> dict[str, Any]:
+        video_id = _receipt_id(data.get("video_id"))
+        provider_task_id = _receipt_id(data.get("task_id")) or _receipt_id(data.get("id"))
         normalized: dict[str, Any] = {"status": str(data.get("status") or "queued")[:64]}
-        if task_id:
-            normalized["task_id"] = str(task_id)
+        if is_agnes_video_modern(model_name):
+            # task_id/id identify the async task; only video_id can query /agnesapi.
+            if not video_id:
+                if _has_submit_receipt(data):
+                    raise _unresolved_receipt()
+                raise ProviderProtocolError("agnes_video submit: missing video_id")
+            normalized["video_id"] = video_id
+            if provider_task_id:
+                normalized["task_id"] = provider_task_id
+        else:
+            # Preserve the historical v2.0 normalized query identity for legacy clients/jobs.
+            if video_id or provider_task_id:
+                normalized["task_id"] = video_id or provider_task_id
         return normalized
 
     @staticmethod
-    def normalize_poll(data: dict[str, Any], task_id: str) -> dict[str, Any]:
-        data = dict(data)
-        data.setdefault("task_id", task_id)
+    def normalize_poll(data: dict[str, Any], task_id: str, model_name: str | None = None) -> dict[str, Any]:
+        data = {key: value for key, value in data.items()
+                if key not in {"local_path", "localized", "remote_video_url", "localize_error"}}
+        # Downstream jobs and old endpoints identify the original polling receipt, not a
+        # response's possibly different task id or remix source.
+        modern = is_agnes_video_modern(model_name)
+        from ..video_delivery import check_poll_receipt
+        # Modern task_id/id are submission IDs, distinct from video_id.
+        check_poll_receipt(data.get("video_id"), task_id)
+        if not modern:
+            check_poll_receipt(data.get("task_id"), task_id)
+        data["task_id"] = task_id
         metadata = data.get("metadata")
         metadata_url = metadata.get("url") if isinstance(metadata, dict) else None
-        video_url = (
-            data.get("video_url")
-            or data.get("remixed_from_video_id")
-            or data.get("url")
-            or data.get("output_url")
-            or metadata_url
-        )
-        # ⚠️ Agnes API 命名不规范：remixed_from_video_id 实际返回的是完整视频 URL 而非视频 ID
+        status = str(data.get("status") or "").lower()
+        completed = status in COMPLETED_PROVIDER_STATUSES
+        if modern:
+            # Only the official terminal success state may expose the video URL.
+            if completed and status != "completed":
+                raise ProviderProtocolError("agnes_video poll: unexpected completion status")
+            video_url = remote_output_url(data.get("url")) if status == "completed" else None
+            if status == "completed" and not video_url:
+                raise ProviderProtocolError("agnes_video poll: completed response has no valid output url")
+        else:
+            # Legacy providers used multiple result fields. A remix source id is never an output.
+            video_url = next((url for candidate in (data.get("url"), data.get("video_url"),
+                             data.get("output_url"), metadata_url) if (url := remote_output_url(candidate))), None)
+            if not status and video_url:
+                data["status"] = "completed"
+            elif status and not completed:
+                video_url = None
         if video_url:
             data["video_url"] = video_url
-            # 有些 Agnes 响应已经给出视频地址，但不一定带标准完成状态。
-            # 同步等待时如果没有状态，这里补成 completed，避免拿到地址后仍然轮询到超时。
-            if not data.get("status"):
-                data["status"] = "completed"
+        else:
+            data.pop("video_url", None)
         return data

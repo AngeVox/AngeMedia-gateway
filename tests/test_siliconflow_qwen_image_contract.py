@@ -109,7 +109,7 @@ class SiliconFlowQwenImageContractTest(ActionWorkerFixture, unittest.TestCase):
                 params['guidance'] = replace(params['guidance'], default=3.0)
                 model = replace(model, operations={'text_to_image': replace(operation, params=params)})
             models.append(model)
-        with patch('angemedia_gateway.providers.image.siliconflow.load_provider_catalog', return_value=replace(catalog, models=tuple(models))):
+        with patch('angemedia_gateway.providers.image.siliconflow.get_catalog', return_value=replace(catalog, models=tuple(models))):
             payload = build_siliconflow_image_payload(self.request(), self.target())
         self.assertEqual((payload['num_inference_steps'], payload['cfg']), (25, 3.0))
 

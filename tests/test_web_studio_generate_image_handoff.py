@@ -157,7 +157,7 @@ class WebStudioGenerateImageHandoffSourceContractTest(unittest.TestCase):
         self.assertIn("generateImage.param.steps", self.i18n_source)
         self.assertIn("generateImage.param.guidance", self.i18n_source)
 
-    def test_reference_image_workflow_loads_safe_assets_before_url_fallback(self) -> None:
+    def test_reference_image_workflow_loads_safe_assets_without_external_link_fallback(self) -> None:
         self.assertIn('/assets?media_type=image&limit=${limit}&offset=${offset}', self.source)
         self.assertIn("loadImageReferenceAssets", self.source)
         self.assertIn("imageReferenceAssets", self.source)
@@ -167,7 +167,12 @@ class WebStudioGenerateImageHandoffSourceContractTest(unittest.TestCase):
         self.assertIn("generateImage.referenceAsset", self.i18n_source)
         self.assertIn("generateImage.referenceAssetHelp", self.i18n_source)
         self.assertIn("generateImage.referenceAssetNone", self.i18n_source)
-        self.assertIn("A selected asset takes priority", self.i18n_source)
+        self.assertIn("generateImage.queueReferenceHelp", self.source)
+        self.assertIn("Studio uses stored images only.", self.i18n_source)
+        self.assertIn("external links are not accepted.", self.i18n_source)
+        self.assertIn("generateImage.singleReferenceConflict", self.source)
+        self.assertNotIn("A selected asset takes priority", self.i18n_source)
+        self.assertNotIn("operationRefUrl", self.source)
 
     def test_provider_mode_visibility_and_help_are_not_catalog_model_specific(self) -> None:
         self.assertIn("providerModeFromSelection", self.source)

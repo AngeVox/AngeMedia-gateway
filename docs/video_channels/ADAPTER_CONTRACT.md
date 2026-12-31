@@ -2,17 +2,9 @@
 
 Video channels must not appear in Studio as selectable channels until this contract is complete.
 
-## Candidate Order
-
-- Runway
-- Kling
-- Vidu
-- MiniMax
-- Google
-
 ## Required Backend Work
 
-- Add a real adapter that can submit tasks and poll status without exposing provider raw payloads.
+- Add a real adapter that can submit tasks and poll status without exposing provider raw payloads. Distinguish acceptance, provider completion, available output, and saved assets; completed statuses with missing or invalid links remain pending.
 - Add runtime configuration schema and safe connection test behavior.
 - Add catalog provider and model entries only after the adapter exists.
 - Add request hash fields that do not include API keys, signed URLs, raw provider responses, or local filesystem paths.

@@ -51,8 +51,13 @@ def generated_url_local_path(url: str) -> str:
     if not relative or any(part in {"", ".", ".."} for part in relative.split("/")):
         return ""
     try:
-        resolved = (C.OUTPUT_DIR / relative).resolve()
-        resolved.relative_to(C.OUTPUT_DIR.resolve())
+        from .storage_files import storage_parts
+        from .services.generated_visibility import generated_path_readable
+        root = C.OUTPUT_DIR.resolve()
+        if not generated_path_readable(root, storage_parts(relative)):
+            return ""
+        resolved = (root / relative).resolve()
+        resolved.relative_to(root)
     except (OSError, ValueError):
         return ""
     return str(resolved) if resolved.is_file() else ""

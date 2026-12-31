@@ -186,7 +186,7 @@ class VideoJobOriginsTest(VideoOriginFixture, unittest.TestCase):
     def test_submit_dispatch_failure_binds_receipt_with_existing_recovery_transaction(self):
         job = self.ordinary_job(); runtime = self.video_runtime()
         worker = runtime.registry.get('video_submit').__self__
-        with patch.object(worker, '_dispatch_stage', side_effect=RuntimeError('fixture outbox failure')):
+        with patch('angemedia_gateway.services.video_stage_transition.enqueue_video_stage', side_effect=RuntimeError('fixture outbox failure')):
             with self.assertRaises(RuntimeError): runtime.handle(self.message(job['id']))
         current = get_job(job['id'])
         self.assertEqual(current['external_task_id'], 'action-video-task')
@@ -198,7 +198,7 @@ class VideoJobOriginsTest(VideoOriginFixture, unittest.TestCase):
     def test_source_and_dispatch_rollback_together_before_recovery(self):
         job = self.ordinary_job(); runtime = self.video_runtime()
         worker = runtime.registry.get('video_submit').__self__
-        with patch.object(worker, '_dispatch_stage', side_effect=RuntimeError('fixture outbox failure')), \
+        with patch('angemedia_gateway.services.video_stage_transition.enqueue_video_stage', side_effect=RuntimeError('fixture outbox failure')), \
                 patch.object(worker, '_record_submitted_recovery', side_effect=RuntimeError('fixture recovery unavailable')):
             with self.assertRaises(RuntimeError): runtime.handle(self.message(job['id']))
         self.assertIsNone(get_job(job['id'])['external_task_id'])

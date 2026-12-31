@@ -1,8 +1,9 @@
 import { providerAvailability } from '../../lib/capabilities.js';
 import { api } from '../../api.js';
 import { t } from '../../i18n.js';
+import { renderUnconfirmedSubmission } from '../../components/submission-notice.js';
 import { badge, statusBadge } from '../../components/badges.js';
-import { button } from '../../components/buttons.js';
+import { button, linkButton } from '../../components/buttons.js';
 import { el, mount } from '../../components/dom.js';
 import { field, input, select, textarea } from '../../components/forms.js';
 import { pageHeader, panel, metaGrid } from '../../components/page.js';
@@ -19,10 +20,11 @@ import { isLegacyModel } from '../../components/model-policy.js';
 import { displayJobErrorCategory, displayJobProviderStatus, displayJobStage } from '../../lib/job-display.js';
 import { navigate, createRenderScope, createPendingScope, bindViewResources } from '../../router.js';
 import { captureSessionScope } from '../../auth.js';
-import { loadImageReferenceAssets } from '../generate-image/reference-assets.js';
+import { openCreationDraft, restoreControl, scalarControls, restoreScalars } from '../../lib/creation-drafts.js';
+import { createReferencePicker } from '../generate-image/reference-picker.js';
 import { createReferenceUpload } from '../generate-image/reference-upload.js';
 import { createVideoMediaInputs } from './media-inputs.js';
-import { applyVideoReferences, publicReferenceSpec, supportsReferenceImage, VideoReferenceInputError } from './reference-payload.js';
+import { applyVideoReferences, publicReferenceSpec, supportsReferenceImage, VideoReferenceInputError, videoReferenceContext } from './reference-payload.js';
 
 function option(label, value, disabled = false) {
   return { label, value, disabled };
@@ -52,25 +54,6 @@ function paramLabel(key) {
 
 function modelById(models, id) {
   return models.find((model) => model.id === id) || null;
-}
-
-function normalizedModelHint(value) {
-  return String(value || '').trim().toLowerCase();
-}
-
-function modelMatchesHint(model, hint) {
-  const normalized = normalizedModelHint(hint);
-  if (!normalized || !model) return false;
-  const candidates = [
-    model.id,
-    model.provider_model,
-    ...(Array.isArray(model.aliases) ? model.aliases : []),
-  ].map(normalizedModelHint).filter(Boolean);
-  return candidates.some((candidate) => (
-    candidate === normalized ||
-    candidate.endsWith(`/${normalized}`) ||
-    normalized.endsWith(`/${candidate}`)
-  ));
 }
 
 function modelsForProvider(models, providerId) {
@@ -157,7 +140,7 @@ function capabilityBadges(model) {
 
 function renderModelSummary(target, model) {
   if (!model) {
-    mount(target, emptyState(t('generateVideo.modelEmpty')));
+    mount(target);
     return;
   }
   mount(target,
@@ -237,8 +220,10 @@ async function loadCatalog() {
   return api.get('/admin/catalog');
 }
 
-function buildPage(catalog, referenceAssets, isViewActive) {
-  let submitting = false;
+function buildPage(catalog, isViewActive) {
+  let submitting = false, draftNeedsReview = false;
+  const draftStore = openCreationDraft('video', captureSessionScope());
+  const draft = draftStore.read();
   const allModels = selectableVideoModels(catalog);
   const providers = videoProvidersForModels(catalog, allModels);
   if (!allModels.length) {
@@ -263,7 +248,9 @@ function buildPage(catalog, referenceAssets, isViewActive) {
     modelsForProvider(allModels, provider.id).some((model) => model.status === 'release'));
   providerSelect.value = releaseProviders.find((provider) => providerAvailability(provider).selectable)?.id ||
     releaseProviders[0]?.id || '';
-  const availabilityHint = el('p', { class: 'field-help', dataset: { providerAvailability: 'true' } });
+  const availabilityHint = el('p', { class: 'field-help', role: 'status', dataset: { providerAvailability: 'true' } });
+  const configureChannel = linkButton(t('providers.title'), '#/providers', { size: 'sm' });
+  const availability = el('div', { class: 'creation-availability span-2' }, availabilityHint, configureChannel);
   const modelSelect = select([], { name: 'model' });
   const sizeSelect = select([], { name: 'size' });
   const widthInput = input({ name: 'width', type: 'number', min: 256, max: 2048 });
@@ -277,6 +264,8 @@ function buildPage(catalog, referenceAssets, isViewActive) {
     placeholder: t('generateVideo.promptPlaceholder'),
   });
   const paramsTarget = el('div', { class: 'form-grid video-param-grid' });
+  const paramsSection = el('div', { class: 'form-subsection' },
+    el('div', { class: 'form-subsection-header' }, t('generateVideo.params')), paramsTarget);
   const advancedParamsTarget = el('div', { class: 'form-grid video-param-grid' });
   const advancedParams = el('details', { class: 'list-disclosure', dataset: { creationAdvanced: 'true' } },
     el('summary', {}, t('creation.advanced')),
@@ -294,49 +283,33 @@ function buildPage(catalog, referenceAssets, isViewActive) {
   const referenceUpload = createReferenceUpload({ target: referenceUploadTarget });
   const publicReferenceUploadTarget = el('div');
   const publicReferenceUpload = createReferenceUpload({ target: publicReferenceUploadTarget, multiple: true, maxFiles: 8 });
-  const publicReferenceAssetSelect = select([
-    ...referenceAssets.map((asset) => option(asset.label, asset.value)),
-  ], { name: 'public_reference_assets', multiple: true, size: Math.min(6, Math.max(2, referenceAssets.length || 2)) });
-  const referenceAssetSelect = select([
-    option(t('generateVideo.referenceAssetNone'), ''),
-    ...referenceAssets.map((asset) => option(asset.label, asset.value)),
-  ], { name: 'reference_asset' });
-  const referencePreviewImage = el('img', { class: 'ref-upload-thumb', alt: '' });
-  const referencePreviewName = el('span', { class: 'ref-upload-info' });
-  const referencePreview = el('div', { class: 'ref-upload-preview', hidden: true },
-    referencePreviewImage,
-    referencePreviewName,
-  );
+  const publicPicker = createReferencePicker({ name: 'public_reference_assets', multiple: true });
+  const singlePicker = createReferencePicker({ name: 'reference_asset' });
+  const publicReferenceAssetSelect = publicPicker.control;
+  const referenceAssetSelect = singlePicker.control;
   const referenceClear = button(t('generateVideo.referenceClear'), { variant: 'secondary' });
   const modelSummary = el('div', { class: 'video-summary-frame' });
   const resultPanel = el('div', { class: 'result-frame' });
   const submit = button(t('generateVideo.submit'), { variant: 'primary' });
+  const draftNotice = el('div', { class: 'creation-availability', role: 'status', hidden: true },
+    el('p', { class: 'field-help' }, t('creation.draftNeedsReview')),
+    button(t('creation.reviewRestored'), { size: 'sm', onClick: () => {
+      draftNeedsReview = false; draftNotice.hidden = true; submit.disabled = submitting || !currentModel();
+    } }));
   const sizePresetField = field(t('generateVideo.sizePreset'), sizeSelect);
   const widthField = field(t('generateVideo.width'), widthInput);
   const heightField = field(t('generateVideo.height'), heightInput);
   let paramInputs = {};
 
-  function syncReferencePreview() {
-    const selected = referenceAssets.find((asset) => asset.value === referenceAssetSelect.value);
-    referencePreview.hidden = !selected;
-    const href = api.assetUrl(selected?.value);
-    referencePreviewImage.hidden = !href;
-    if (href) referencePreviewImage.src = href;
-    else referencePreviewImage.removeAttribute('src');
-    referencePreviewName.textContent = selected?.label || '';
-  }
-
   function clearReference() {
     referenceUpload.clear();
     publicReferenceUpload.clear();
-    referenceAssetSelect.value = '';
-    Array.from(publicReferenceAssetSelect.options).forEach((item) => { item.selected = false; });
+    publicPicker.clear(); singlePicker.clear();
     firstFrameUrlInput.value = '';
     lastFrameUrlInput.value = '';
     referenceUrlsInput.value = '';
     mediaInputs.clear();
     mount(refInputsTarget, renderReferenceInputs(currentModel()));
-    syncReferencePreview();
   }
 
   function selectedPublicReferenceAssets() {
@@ -353,7 +326,7 @@ function buildPage(catalog, referenceAssets, isViewActive) {
         field(t('generateVideo.referenceUpload'), publicReferenceUploadTarget, {
           help: t('generateVideo.relayLocalReferenceHelp'),
         }),
-        field(t('generateVideo.referenceAssets'), publicReferenceAssetSelect, {
+        publicPicker.field(t('generateVideo.referenceAssets'), {
           help: t('generateVideo.relayAssetReferenceHelp'),
         }),
       ];
@@ -376,10 +349,9 @@ function buildPage(catalog, referenceAssets, isViewActive) {
       field(t('generateVideo.referenceUpload'), referenceUploadTarget, {
         help: t('generateVideo.referenceUploadHelp'),
       }),
-      field(t('generateVideo.referenceAsset'), referenceAssetSelect, {
+      singlePicker.field(t('generateVideo.referenceAsset'), {
         help: t('generateVideo.referenceAssetHelp'),
       }),
-      referencePreview,
       mediaInputs.render(model),
       el('div', { class: 'action-row video-reference-actions' }, referenceClear),
     );
@@ -395,12 +367,15 @@ function buildPage(catalog, referenceAssets, isViewActive) {
     const state = providerAvailability(provider);
     availabilityHint.hidden = state.selectable;
     availabilityHint.textContent = state.selectable ? '' : t(state.reasonKey);
+    availability.hidden = state.selectable;
     submit.disabled = submitting || !state.selectable;
     const filtered = state.selectable ? modelsForProvider(allModels, providerSelect.value) : [];
-    replaceOptions(modelSelect, filtered.map((model) => option(modelLabel(model), model.id)));
-    if (!modelById(filtered, modelSelect.value) && filtered[0]) {
-      modelSelect.value = filtered[0].id;
-    }
+    modelSelect.disabled = !filtered.length;
+    replaceOptions(modelSelect, filtered.length
+      ? filtered.map((model) => option(modelLabel(model), model.id))
+      : [option(t('generateVideo.modelEmpty'), '', true)]);
+    if (!filtered.length) modelSelect.value = '';
+    else if (!modelById(filtered, modelSelect.value)) modelSelect.value = filtered[0].id;
     syncModelMetadata();
   }
 
@@ -425,7 +400,9 @@ function buildPage(catalog, referenceAssets, isViewActive) {
 
   function syncModelMetadata() {
     const model = currentModel();
-    submit.disabled = submitting || !model;
+    submit.disabled = submitting || draftNeedsReview || !model;
+    paramsSection.hidden = !model;
+    referenceSection.hidden = !model;
     const dimensionSize = usesDimensionSize(model);
     sizePresetField.hidden = !dimensionSize;
     widthField.hidden = !dimensionSize;
@@ -454,7 +431,7 @@ function buildPage(catalog, referenceAssets, isViewActive) {
     mount(advancedParamsTarget, advancedFields);
     advancedParams.hidden = !advancedFields.length;
     if (!Object.keys(paramInputs).length) {
-      mount(paramsTarget, emptyState(t('generateVideo.noParams')));
+      mount(paramsTarget, el('p', { class: 'field-help span-2' }, t('generateVideo.noParams')));
     }
 
     mount(refInputsTarget, renderReferenceInputs(model));
@@ -462,46 +439,43 @@ function buildPage(catalog, referenceAssets, isViewActive) {
     renderModelSummary(modelSummary, model);
   }
 
-  function applySizeSuggestion(size) {
-    const value = String(size || '').trim();
-    const parsed = parseSizePreset(value);
-    if (!parsed) return;
-    const hasPreset = Array.from(sizeSelect.options).some((item) => item.value === value);
-    sizeSelect.value = hasPreset ? value : 'custom';
-    widthInput.value = String(parsed.width);
-    heightInput.value = String(parsed.height);
-    syncSizeFields();
+  function referenceFormValues() {
+    return {
+      asset: referenceAssetSelect.value,
+      assets: selectedPublicReferenceAssets(),
+      firstFrame: firstFrameUrlInput.value,
+      lastFrame: lastFrameUrlInput.value,
+      urls: referenceUrlsInput.value,
+    };
   }
 
-  function applyModelSuggestion(result) {
-    const route = result?.route || {};
-    const modelHint = route.model || result?.model_hint || result?.recommended_model;
-    const providerHint = route.provider || result?.provider;
-    const eligible = allModels.filter((item) => providerAvailability(modelProvider(providers, item)).selectable);
-    const model = eligible.find((item) => (
-      (!providerHint || item.provider_id === providerHint) &&
-      modelMatchesHint(item, modelHint)
-    )) || (providerHint ? eligible.find((item) => item.provider_id === providerHint) : null);
-    if (!model) return false;
-    providerSelect.value = model.provider_id;
-    syncModelOptions();
-    modelSelect.value = model.id;
-    syncModelMetadata();
-    return true;
-  }
-
-  function applyPromptCopilotResult(result) {
-    const appliedModel = applyModelSuggestion(result);
-    applySizeSuggestion(result?.suggested_params?.size || result?.route?.size);
-    return appliedModel;
+  function assistantFormContext() {
+    const model = currentModel();
+    const values = referenceFormValues();
+    const upload = publicReferenceSpec(model) ? publicReferenceUpload : referenceUpload;
+    const media = mediaInputs.capture();
+    const mode = paramInputs.mode?.control.value;
+    const result = {
+      selectedModel: model ? model.provider_id + '::' + model.id : '',
+      negativePrompt: paramInputs.negative_prompt?.control.value || '',
+      referencesInvalid: upload.hasSelectionError(),
+      // Used only by the modal's local changed-form guard. Not sent to the API.
+      localReferenceState: { values, media, mode, pendingCount: upload.pendingCount() },
+    };
+    try {
+      result.referenceContext = videoReferenceContext(model, values, upload.pendingCount(), media, mediaInputs.apply, mode);
+    } catch {
+      result.referencesInvalid = true;
+    }
+    return result;
   }
 
   function openVideoPromptCopilot() {
-    openPromptCopilot({ promptInput, mediaType: 'video', onApply: applyPromptCopilotResult });
+    openPromptCopilot({ promptInput, mediaType: 'video', getFormContext: assistantFormContext });
   }
 
   async function submitVideo() {
-    if (submitting || !resources.isActive()) return;
+    if (submitting || draftNeedsReview || !resources.isActive()) return;
     const prompt = promptInput.value.trim();
     const model = currentModel();
     if (!prompt) {
@@ -538,13 +512,7 @@ function buildPage(catalog, referenceAssets, isViewActive) {
 
     submitting = true; submit.disabled = true;
     submit.textContent = t('generateVideo.submitting');
-    const referenceValues = {
-      asset: referenceAssetSelect.value,
-      assets: selectedPublicReferenceAssets(),
-      firstFrame: firstFrameUrlInput.value,
-      lastFrame: lastFrameUrlInput.value,
-      urls: referenceUrlsInput.value,
-    };
+    const referenceValues = referenceFormValues();
     const mediaValues = mediaInputs.capture();
     const isSessionCurrent = captureSessionScope();
     const scope = createPendingScope(() => resources.isActive() && isSessionCurrent());
@@ -575,7 +543,7 @@ function buildPage(catalog, referenceAssets, isViewActive) {
       scope.close();
       submitting = false;
       if (active) {
-        submit.disabled = !currentModel();
+        submit.disabled = draftNeedsReview || !currentModel();
         submit.textContent = t('generateVideo.submit');
       }
     }
@@ -584,24 +552,56 @@ function buildPage(catalog, referenceAssets, isViewActive) {
   providerSelect.addEventListener('change', syncModelOptions);
   modelSelect.addEventListener('change', syncModelMetadata);
   sizeSelect.addEventListener('change', syncSizeFields);
-  referenceAssetSelect.addEventListener('change', syncReferencePreview);
   referenceClear.addEventListener('click', clearReference);
   submit.addEventListener('click', submitVideo);
 
   syncModelOptions();
+  if (draft) {
+    promptInput.value = draft.prompt;
+    let valid = restoreControl(providerSelect, draft.provider);
+    syncModelOptions();
+    valid = restoreControl(modelSelect, draft.model) && valid;
+    if (draft.upstream !== currentModel()?.provider_model) valid = false;
+    syncModelMetadata();
+    if (usesDimensionSize(currentModel())) {
+      valid = restoreControl(sizeSelect, draft.size) && valid;
+      syncSizeFields();
+      if (!widthInput.disabled) {
+        valid = restoreControl(widthInput, draft.width) && valid;
+        valid = restoreControl(heightInput, draft.height) && valid;
+      }
+    }
+    valid = restoreScalars(Object.values(paramInputs).map(item => item.control), draft.parameters) && valid;
+    syncReferenceSection();
+    draftNeedsReview = !valid || draft.needsReview;
+    draftNotice.hidden = !draftNeedsReview;
+    submit.disabled = draftNeedsReview || !currentModel();
+  }
   renderResultEmpty(resultPanel);
   applyAssistantPlanPrefill(promptInput, 'video');
 
+  function saveDraft() {
+    const media = mediaInputs.capture();
+    const hasReferences = [referenceAssetSelect.value, ...selectedPublicReferenceAssets(), firstFrameUrlInput.value,
+      lastFrameUrlInput.value, referenceUrlsInput.value, media.audios, media.video]
+      .some(Boolean) || referenceUpload.hasPendingFile() || publicReferenceUpload.hasPendingFile()
+      || referenceUpload.hasSelectionError() || publicReferenceUpload.hasSelectionError();
+    draftStore.save({ prompt: promptInput.value, provider: providerSelect.value,
+      model: currentModel()?.id, upstream: currentModel()?.provider_model, size: sizeSelect.value, width: widthInput.value, height: heightInput.value,
+      parameters: scalarControls(Object.values(paramInputs).map(item => item.control)),
+      needsReview: draftNeedsReview || hasReferences });
+  }
+
   const uploads = [referenceUpload, publicReferenceUpload];
   const resources = bindViewResources(() => isViewActive() && referenceSection.isConnected && resultPanel.isConnected, {
-    dispose: () => { uploads.forEach(upload => upload.dispose()); mediaInputs.clear(); },
+    dispose: () => { saveDraft(); publicPicker.close(); singlePicker.close(); uploads.forEach(upload => upload.dispose()); mediaInputs.clear(); },
     suspend: () => {
-      uploads.forEach(upload => upload.suspend());
-      if (submitting) renderResultEmpty(resultPanel);
+      publicPicker.close(); singlePicker.close(); uploads.forEach(upload => upload.suspend());
+      if (submitting) renderUnconfirmedSubmission(resultPanel);
     },
     resume: () => {
       uploads.forEach(upload => upload.resume());
-      submit.disabled = submitting || !currentModel();
+      submit.disabled = submitting || draftNeedsReview || !currentModel();
       if (!submitting) submit.textContent = t('generateVideo.submit');
     },
   });
@@ -620,18 +620,16 @@ function buildPage(catalog, referenceAssets, isViewActive) {
           field(t('generateVideo.prompt'), promptInput, { className: 'span-2' }),
           el('div', { class: 'form-grid' },
             field(t('generateVideo.provider'), providerSelect),
-            availabilityHint,
             field(t('generateVideo.model'), modelSelect),
+            availability,
             sizePresetField,
             widthField,
             heightField,
           ),
-          el('div', { class: 'form-subsection' },
-            el('div', { class: 'form-subsection-header' }, t('generateVideo.params')),
-            paramsTarget,
-          ),
+          paramsSection,
           referenceSection,
           advancedParams,
+          draftNotice,
           el('div', { class: 'action-row creator-actions' },
             button(t('generateVideo.promptCopilotAction'), { onClick: openVideoPromptCopilot }),
             submit,
@@ -654,12 +652,9 @@ export async function render() {
   mount(content, loadingState(t('common.loading')));
 
   try {
-    const [catalog, referenceAssets] = await Promise.all([
-      loadCatalog(),
-      loadImageReferenceAssets(scope.isActive).catch(() => []),
-    ]);
+    const catalog = await loadCatalog();
     if (!scope.isActive()) return;
-    mount(content, buildPage(catalog, referenceAssets, scope.isActive));
+    mount(content, buildPage(catalog, scope.isActive));
   } catch (error) {
     if (!scope.isActive()) return;
     mount(content,

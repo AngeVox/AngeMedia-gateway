@@ -1,7 +1,9 @@
-# Provider 429 / Rate Limit Runbook
+# 渠道限流、额度与余额 / Rate limit and quota
 
-HTTP 429、rate limit、quota 或 insufficient balance 通常归类为 provider_rate_limited。先确认是否只有单个渠道/模型受影响，再看 retryable 和 human_hint。短期限速可以等待后重试；额度或余额不足则需要在 Provider 侧处理。
+## 返回 HTTP 429、额度不足、余额不足怎么办？
 
-不要通过高频自动重试绕过 Provider 限速。队列恢复应保持有界 backoff，并避免同一生成请求并发重复提交。若多个用户同时触发 429，可降低并发、延长重试间隔或改用其他已配置且具备对应能力的渠道。
+先核对具体渠道和模型，以及服务商给出的错误说明。短期限流适合等待后再试，额度或余额问题需要在服务商侧处理。多条任务同时限流时，可由管理员降低并发，或选择已配置且支持所需能力的其他渠道。不要高频重提同一条可能已受理的请求。
 
-Assistant 只能给出诊断和下一步检查，不应自行修改并发、额度或渠道开关。
+## How do I handle 429, rate limits or insufficient quota?
+
+Check the specific model, channel, and provider explanation. Temporary limits may clear after waiting, whereas exhausted quota or balance needs provider-side attention. Administrators can reduce concurrency or choose a compatible configured channel. Avoid repeated submissions of a request that may already have been accepted.

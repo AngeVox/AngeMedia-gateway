@@ -65,7 +65,10 @@ class AssistantPromptCopilotApiTest(unittest.TestCase):
         skill = load_assistant_skill("video_prompt_planner")
         self.assertEqual(skill.id, "video_prompt_planner")
         self.assertIn("local_prompt_enhancer", skill.allowed_tools)
-        self.assertIn("model prompt in English", skill.body)
+        self.assertIn("English descriptions when feasible", skill.body)
+        self.assertIn("exact lettering", skill.body)
+        self.assertIn("original language", skill.body)
+        self.assertIn("rather than claiming a complete translation", skill.body)
         with self.assertRaises(ValueError):
             load_assistant_skill("../escape")
 
@@ -144,19 +147,63 @@ class AssistantPromptCopilotApiTest(unittest.TestCase):
         body = response.json()
         self.assertEqual(body["input_summary"]["media_type"], "video")
         self.assertEqual(body["skill"]["id"], "video_prompt_planner")
-        self.assertEqual(body["route"]["provider"], "agnes_video")
-        self.assertEqual(body["route"]["model"], "agnes-video-v2.0")
-        self.assertEqual(body["suggested_params"]["size"], "1152x768")
-        self.assertEqual(body["suggested_params"]["width"], 1152)
-        self.assertEqual(body["suggested_params"]["height"], 768)
-        self.assertEqual(body["suggested_params"]["num_frames"], 121)
-        self.assertEqual(body["suggested_params"]["frame_rate"], 24)
-        self.assertEqual(body["suggested_params"]["input_mode"], "t2v")
-        self.assertIsNone(body["suggested_params"]["aspect_ratio"])
-        for gated in ("seconds", "mode"):
-            self.assertNotIn(gated, body["suggested_params"])
-        self.assertIn("camera", body["model_prompt_en"].lower())
-        self.assertIn("motion", body["model_prompt_en"].lower())
+        self.assertIsNone(body["route"]["provider"])
+        self.assertIsNone(body["route"]["model"])
+        self.assertEqual(body["suggested_params"], {})
+        self.assertEqual(body["model_prompt_en"], "帮我生成一段猫从沙发跳到窗台的视频")
+        self.assertTrue(body["warnings"])
+        self.assertIsNone(body["negative_prompt"])
+
+    def test_video_suggestions_use_exact_catalog_entries_or_abstain(self) -> None:
+        self.login_admin()
+        from angemedia_gateway.services import prompt_copilot
+        for hint, size, expected in (
+            ("agnes-video-2.5-flash", "1080P", ("agnes_video", "agnes-video-2.5-flash", None)),
+            ("agnes-video-v2.5", "1080p", ("agnes_video", "agnes-video-2.5", "1080P")),
+            ("wan-fast", "480P", ("pollinations", "alibaba/wan-2.2-fast", "480p")),
+            ("agnes-video-v2.0", "1152x768", (None, None, None)),
+            ("unrelated/agnes-video-2.5", "720P", (None, None, None)),
+            ("different-agnes-video-2.5-flash", None, (None, None, None)),
+            ("flux", None, (None, None, None)),
+            (None, None, (None, None, None)),
+        ):
+            with self.subTest(hint=hint), patch.object(prompt_copilot, "assistant_enabled", return_value=True), \
+                 patch.object(prompt_copilot, "_llm_configured", return_value=True), \
+                 patch.object(prompt_copilot, "call_llm_for_prompt_copilot", new=AsyncMock(return_value={
+                     "model_hint": hint, "size": size, "notes": ["you could try agnes-video-2.5"],
+                     "model_prompt_en": "A cat in motion.",
+                 })):
+                response = self.client.post("/v1/assistant/prompt-copilot",
+                                            json={"prompt": "a cat", "media_type": "video"})
+                self.assertEqual(response.status_code, 200, response.text)
+                body = response.json()
+                self.assertTrue(body["assistant_status"]["llm_used"])
+                route = body["route"]
+                self.assertEqual((route["provider"], route["model"], route["size"]), expected)
+                self.assertEqual(body["suggested_params"], {"size": expected[2]} if expected[2] else {})
+
+    def test_exact_non_english_lettering_survives_without_offering_policy_blocked_model(self):
+        self.login_admin()
+        brief = '海报上只写“夜渡”，不加副标题。'
+        draft = 'Indigo cover bearing only “夜渡”, with no subtitle.'
+        with patch.dict(os.environ, {"ANGE_ASSISTANT_ALLOW_PAID": "false"}), \
+             patch("angemedia_gateway.services.prompt_copilot.assistant_enabled", return_value=True), \
+             patch("angemedia_gateway.services.prompt_copilot._llm_configured", return_value=True), \
+             patch("angemedia_gateway.services.prompt_copilot.call_llm_for_prompt_copilot",
+                   new=AsyncMock(side_effect=[{"model_prompt_en": draft, "model_hint": "openai-image"},
+                                              {"model_prompt_en": "An indigo cover with a translated title."}])):
+            def suggest():
+                return self.client.post("/v1/assistant/prompt-copilot",
+                                        json={"prompt": brief, "media_type": "image", "language": "zh"}).json()
+            kept, lost = suggest(), suggest()
+        self.assertTrue(kept["can_apply"])
+        self.assertTrue(kept["model_prompt_en"].startswith(draft))
+        self.assertIn("不加副标题", kept["model_prompt_en"])
+        self.assertTrue(kept["warnings"])
+        self.assertIsNone(kept["route"]["model"])
+        self.assertIn(brief, lost["model_prompt_en"])
+        self.assertFalse(lost["assistant_status"]["llm_used"])
+        self.assertTrue(lost["warnings"])
 
     def test_english_user_is_not_forced_to_chinese_display(self) -> None:
         self.login_admin()

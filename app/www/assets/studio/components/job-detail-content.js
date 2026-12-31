@@ -2,7 +2,7 @@ import { t } from '../i18n.js';
 import { api } from '../api.js';
 import { confirmModal } from './modal.js?v=web-studio-2j';
 import { displayJobErrorCategory, displayJobErrorHint, displayJobEventType, displayJobProvider, displayJobProviderStatus,
-  displayJobStage, displayJobSummaryKey, displayJobSummaryValue, showJobErrorMessage } from '../lib/job-display.js';
+  displayJobStage, displayJobSummaryKey, displayJobSummaryValue, showJobDetailErrorMessage } from '../lib/job-display.js';
 import { formatDate, formatDuration } from '../lib/format.js';
 import { redactInlineSecret, safeText } from '../lib/security.js';
 import { navigate } from '../router.js';
@@ -39,14 +39,14 @@ function diagnostics(detail) {
   const hint = displayJobErrorHint(detail);
   if (!detail.error_message && !hint && !detail.error_category) return null;
   return el('div', { class: 'job-diagnostics job-detail-diagnostics' },
-    hint ? el('p', { class: 'job-hint' }, safeText(hint, 180)) : null,
+    hint ? el('p', { class: 'job-hint' }, redactInlineSecret(hint)) : null,
     el('div', { class: 'action-row' },
       detail.error_category ? badge(displayJobErrorCategory(detail.error_category), 'danger') : null,
       detail.retryable === true ? badge(t('jobs.retryable'), 'warning') : null,
       detail.retryable === false ? badge(t('jobs.notRetryable'), 'muted') : null,
       detail.gateway_stage ? badge(displayJobStage(detail.gateway_stage), 'info') : null,
     ),
-    showJobErrorMessage(detail) ? el('p', { class: 'job-detail-line' }, safeText(detail.error_message, 260)) : null,
+    showJobDetailErrorMessage(detail) ? el('p', { class: 'job-detail-line' }, safeText(detail.error_message, 260)) : null,
   );
 }
 

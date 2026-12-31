@@ -1,6 +1,7 @@
 """助手运行的状态、租约凭据及拒绝分类，不依赖模型或HTTP。"""
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from collections.abc import Mapping
 from typing import Any
@@ -32,6 +33,10 @@ class RunLeaseLost(AssistantRunError):
     pass
 
 
+class RunDeadlineReached(RunLeaseLost):
+    pass
+
+
 class RunRequestConflict(AssistantRunError):
     pass
 
@@ -46,6 +51,12 @@ class RunLease:
     session_id: str
     fence: int
     owner_token: str = field(repr=False)
+    # Local execution bound; never persisted or used as a replacement for the owner fence.
+    monotonic_deadline: float | None = field(default=None, repr=False, compare=False)
+
+    def deadline_reached(self, now_ms: int, deadline_ms: int) -> bool:
+        return (now_ms >= deadline_ms or
+                (self.monotonic_deadline is not None and time.monotonic() >= self.monotonic_deadline))
 
 
 @dataclass(frozen=True)
@@ -70,5 +81,7 @@ def require_owned_run(run: Mapping[str, Any] | None, slot: Mapping[str, Any] | N
                       lease: RunLease, now_ms: int) -> None:
     """同步仓库与异步检查点共用同一租约判定；调用者必须持有运行库写锁。"""
     require_run_owner(run, slot, lease)
-    if now_ms >= run["deadline_ms"] or slot["expires_ms"] <= now_ms:
+    if lease.deadline_reached(now_ms, run["deadline_ms"]):
+        raise RunDeadlineReached("运行总体时限已到达")
+    if slot["expires_ms"] <= now_ms:
         raise RunLeaseLost("运行租约已失效")

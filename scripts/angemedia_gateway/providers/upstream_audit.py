@@ -12,7 +12,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import httpx
 
-from .catalog.loader import load_provider_catalog
+from .catalog.snapshot import get_catalog
 from .catalog.schema import ProviderCatalog
 
 
@@ -232,7 +232,7 @@ def audit_upstream_models(
     or arbitrary remote URLs. Upstream additions are review candidates only.
     """
 
-    loaded_catalog = catalog or load_provider_catalog()
+    loaded_catalog = catalog or get_catalog()
     env = environ if environ is not None else os.environ
     fetcher = fetch_json or _default_fetch_json
     selected = set(provider_ids or ())

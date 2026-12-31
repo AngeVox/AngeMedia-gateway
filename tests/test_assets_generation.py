@@ -1,9 +1,12 @@
 """生成成功后写入 assets 表的集成测试。"""
 from __future__ import annotations
+from video_fixture_support import MP4
 
 import asyncio
 import base64
 import copy
+import io
+from PIL import Image
 import os
 import shutil
 import sqlite3
@@ -22,6 +25,13 @@ from angemedia_gateway.schemas import ImageRequest, VideoRequest  # noqa: E402
 from angemedia_gateway.services import media_service as media_mod  # noqa: E402
 from angemedia_gateway.services.media_service import MediaService  # noqa: E402
 from angemedia_gateway.state import init_db, list_assets  # noqa: E402
+from angemedia_gateway.services.image_dispatch import ImageDispatchFailure
+
+def png_bytes(color="blue"):
+    stream=io.BytesIO()
+    Image.new("RGB",(3,3),color=color).save(stream,format="PNG")
+    return stream.getvalue()
+PNG=png_bytes()
 
 
 class FakeImageProvider:
@@ -101,7 +111,7 @@ class AssetsGenerationTest(unittest.TestCase):
     def test_image_generation_with_local_path_writes_asset_and_preserves_response(self) -> None:
         filename = "generated-image.png"
         image_file = self.output_dir / filename
-        image_file.write_bytes(b"fake image bytes")
+        image_file.write_bytes(PNG)
         result = {
             "created": 0,
             "data": [{
@@ -119,8 +129,11 @@ class AssetsGenerationTest(unittest.TestCase):
         self.assertEqual(asset["source"], "generated")
         self.assertEqual(asset["media_type"], "image")
         self.assertEqual(asset["storage_area"], "output")
-        self.assertEqual(asset["relative_path"], filename)
-        self.assertEqual(asset["url_path"], f"/generated/{filename}")
+        owned=Path(response["data"][0]["local_path"])
+        self.assertTrue(owned.name.startswith("image-job-"))
+        self.assertEqual(owned.read_bytes(), PNG)
+        self.assertEqual(asset["relative_path"], owned.name)
+        self.assertEqual(asset["url_path"], f"/generated/{owned.name}")
         self.assertEqual(asset["size"], image_file.stat().st_size)
         self.assertEqual(asset["prompt"], "a generated cat")
         self.assertEqual(asset["model"], "fake-model")
@@ -128,13 +141,13 @@ class AssetsGenerationTest(unittest.TestCase):
         self.assertEqual(asset["duration_ms"], response["duration_ms"])
 
         self.assertIn("data", response)
-        self.assertEqual(response["data"][0]["url"], self._generated_url(filename))
-        self.assertEqual(response["data"][0]["local_path"], str(image_file))
+        self.assertEqual(response["data"][0]["url"], self._generated_url(owned.name))
+        self.assertEqual(response["data"][0]["local_path"], str(owned))
         self.assertIn("history_id", response)
         self.assertNotIn("asset", response)
         self.assertNotIn("asset_id", response)
 
-    def test_image_generation_with_multiple_local_paths_writes_each_valid_asset(self) -> None:
+    def test_invalid_multi_output_cannot_publish_partial_assets(self) -> None:
         first_name = "multi-first.png"
         second_name = "multi-second.png"
         missing_name = "multi-missing.png"
@@ -143,9 +156,9 @@ class AssetsGenerationTest(unittest.TestCase):
         second_file = self.output_dir / second_name
         missing_file = self.output_dir / missing_name
         outside_file = Path(self._tmp_dir) / outside_name
-        first_file.write_bytes(b"first image bytes")
-        second_file.write_bytes(b"second image bytes")
-        outside_file.write_bytes(b"outside image bytes")
+        first_file.write_bytes(PNG)
+        second_file.write_bytes(PNG)
+        outside_file.write_bytes(PNG)
         result = {
             "created": 0,
             "data": [
@@ -176,39 +189,20 @@ class AssetsGenerationTest(unittest.TestCase):
             ],
         }
 
-        response = self._run_builtin_image(result, prompt="multi image prompt")
-
-        assets = {asset["relative_path"]: asset for asset in list_assets(limit=10)}
-        self.assertEqual(set(assets), {first_name, second_name})
-        self.assertEqual(assets[first_name]["source"], "generated")
-        self.assertEqual(assets[first_name]["media_type"], "image")
-        self.assertEqual(assets[first_name]["storage_area"], "output")
-        self.assertEqual(assets[first_name]["url_path"], f"/generated/{first_name}")
-        self.assertEqual(assets[first_name]["size"], first_file.stat().st_size)
-        self.assertEqual(assets[first_name]["prompt"], "multi image prompt")
-        self.assertEqual(assets[first_name]["model"], "fake-model")
-        self.assertEqual(assets[first_name]["provider"], "fake")
-        self.assertEqual(assets[first_name]["duration_ms"], response["duration_ms"])
-        self.assertEqual(assets[second_name]["url_path"], f"/generated/{second_name}")
-        self.assertEqual(assets[second_name]["size"], second_file.stat().st_size)
-
-        self.assertEqual(len(response["data"]), 5)
-        self.assertEqual(response["data"][0]["local_path"], str(first_file))
-        self.assertNotIn("local_path", response["data"][1])
-        self.assertEqual(response["data"][2]["local_path"], str(missing_file))
-        self.assertEqual(response["data"][3]["local_path"], str(outside_file))
-        self.assertEqual(response["data"][4]["local_path"], str(second_file))
-        self.assertNotIn("asset", response)
-        self.assertNotIn("asset_id", response)
+        with self.assertRaises(ImageDispatchFailure):
+            self._run_builtin_image(result, prompt="multi image prompt")
+        self.assertEqual(list_assets(limit=10), [])
+        self.assertTrue(first_file.exists())
+        self.assertTrue(second_file.exists())
+        self.assertTrue(outside_file.exists())
+        self.assertFalse(missing_file.exists())
 
     def test_image_generation_without_local_path_does_not_write_asset(self) -> None:
         result = {"created": 0, "data": [{"url": self._generated_url("no-local-path.png")}]}
 
-        response = self._run_builtin_image(result)
-
+        with self.assertRaises(ImageDispatchFailure):
+            self._run_builtin_image(result)
         self.assertEqual(list_assets(limit=10), [])
-        self.assertIn("data", response)
-        self.assertNotIn("local_path", response["data"][0])
 
     def test_remote_image_generation_forces_localization_for_preview_and_assets(self) -> None:
         C.AUTO_DOWNLOAD_GENERATED = False
@@ -225,13 +219,15 @@ class AssetsGenerationTest(unittest.TestCase):
             stable_id: str | None = None,
             *,
             force: bool = False,
+            image_output: bool = False,
         ):
             seen["url"] = url
             seen["prefix"] = prefix
             seen["fallback_ext"] = fallback_ext
             seen["stable_id"] = stable_id
             seen["force"] = force
-            image_file.write_bytes(b"localized image bytes")
+            seen["image_output"] = image_output
+            image_file.write_bytes(PNG)
             return self._generated_url(filename), str(image_file), None
 
         with patch("angemedia_gateway.media.try_download_remote_media", fake_try_download_remote_media):
@@ -241,17 +237,20 @@ class AssetsGenerationTest(unittest.TestCase):
         self.assertEqual(seen["prefix"], "image_fake")
         self.assertEqual(seen["fallback_ext"], ".png")
         self.assertTrue(seen["force"])
+        self.assertTrue(seen["image_output"])
         self.assertIn("fake:fake-model", str(seen["stable_id"]))
         self.assertEqual(response["data"][0]["remote_url"], remote_url)
-        self.assertEqual(response["data"][0]["url"], self._generated_url(filename))
-        self.assertEqual(response["data"][0]["local_path"], str(image_file))
+        owned = Path(response["data"][0]["local_path"])
+        self.assertTrue(owned.name.startswith("image-job-"))
+        self.assertEqual(owned.read_bytes(), PNG)
+        self.assertEqual(response["data"][0]["url"], self._generated_url(owned.name))
         self.assertTrue(response["data"][0]["localized"])
 
         assets = list_assets(limit=10)
         self.assertEqual(len(assets), 1)
         self.assertEqual(assets[0]["source"], "generated")
         self.assertEqual(assets[0]["media_type"], "image")
-        self.assertEqual(assets[0]["url_path"], f"/generated/{filename}")
+        self.assertEqual(assets[0]["url_path"], f"/generated/{owned.name}")
         self.assertEqual(assets[0]["prompt"], "localized cat")
 
     def test_remote_generated_path_is_not_mistaken_for_gateway_local_file(self) -> None:
@@ -262,7 +261,7 @@ class AssetsGenerationTest(unittest.TestCase):
         self.assertFalse(is_generated_local_url("https://cdn.example.com/generated/remote.png"))
 
         local_file = self.output_dir / "local.png"
-        local_file.write_bytes(b"fake png bytes")
+        local_file.write_bytes(PNG)
         self.assertEqual(generated_url_local_path("/generated/local.png"), str(local_file.resolve()))
         self.assertEqual(generated_url_local_path("http://testserver/generated/local.png"), str(local_file.resolve()))
         self.assertEqual(generated_url_local_path("https://cdn.example.com/generated/remote.png"), "")
@@ -272,7 +271,7 @@ class AssetsGenerationTest(unittest.TestCase):
 
         filename = "already-local.png"
         image_file = self.output_dir / filename
-        image_file.write_bytes(b"fake png bytes")
+        image_file.write_bytes(PNG)
         result = {"created": 0, "data": [{"url": f"/generated/{filename}"}]}
 
         response = asyncio.run(localize_image_result(result, "fake", "fake-model", force=True))
@@ -284,14 +283,14 @@ class AssetsGenerationTest(unittest.TestCase):
     def test_localize_image_result_materializes_b64_image_atomically(self) -> None:
         from angemedia_gateway.media import localize_image_result
 
-        content = b"\x89PNG\r\n\x1a\nopenai-image-output"
+        content = PNG
         result = {"created": 0, "data": [{"b64_json": base64.b64encode(content).decode("ascii")}]}
 
         response = asyncio.run(localize_image_result(result, "openai_image", "gpt-image-2.5-sunburst", force=True))
 
         item = response["data"][0]
         self.assertNotIn("b64_json", item)
-        self.assertTrue(item["url"].startswith("http://testserver/generated/image-openai-"))
+        self.assertTrue(item["url"].startswith("http://testserver/generated/image-job-"))
         self.assertTrue(item["localized"])
         local_path = Path(item["local_path"])
         self.assertTrue(local_path.is_file())
@@ -304,7 +303,7 @@ class AssetsGenerationTest(unittest.TestCase):
         result = {"created": 0, "data": [{"b64_json": "not-valid-base64***"}]}
         with self.assertRaises(RuntimeError):
             asyncio.run(localize_image_result(result, "openai_image", "gpt-image-2.5-sunburst", force=True))
-        self.assertEqual(list(self.output_dir.iterdir()), [])
+        self.assertEqual(list(self.output_dir.glob("*.png")), [])
 
     def test_image_generation_with_missing_local_path_file_does_not_write_asset(self) -> None:
         filename = "missing-image.png"
@@ -318,16 +317,15 @@ class AssetsGenerationTest(unittest.TestCase):
             }],
         }
 
-        response = self._run_builtin_image(result)
-
+        with self.assertRaises(ImageDispatchFailure):
+            self._run_builtin_image(result)
         self.assertFalse(missing_path.exists())
         self.assertEqual(list_assets(limit=10), [])
-        self.assertEqual(response["data"][0]["local_path"], str(missing_path))
 
     def test_image_generation_with_local_path_outside_output_dir_does_not_write_asset(self) -> None:
         filename = "outside-output.png"
         outside_file = Path(self._tmp_dir) / filename
-        outside_file.write_bytes(b"outside output bytes")
+        outside_file.write_bytes(PNG)
         result = {
             "created": 0,
             "data": [{
@@ -337,16 +335,15 @@ class AssetsGenerationTest(unittest.TestCase):
             }],
         }
 
-        response = self._run_builtin_image(result)
-
+        with self.assertRaises(ImageDispatchFailure):
+            self._run_builtin_image(result)
         self.assertTrue(outside_file.exists())
         self.assertEqual(list_assets(limit=10), [])
-        self.assertEqual(response["data"][0]["local_path"], str(outside_file))
 
-    def test_repeated_generation_same_local_path_does_not_duplicate_asset(self) -> None:
+    def test_repeated_generation_same_local_path_keeps_independent_asset_ownership(self) -> None:
         filename = "same-path.png"
         image_file = self.output_dir / filename
-        image_file.write_bytes(b"same image bytes")
+        image_file.write_bytes(PNG)
         result = {
             "created": 0,
             "data": [{
@@ -356,18 +353,22 @@ class AssetsGenerationTest(unittest.TestCase):
             }],
         }
 
-        self._run_builtin_image(result, prompt="first prompt")
-        self._run_builtin_image(result, prompt="second prompt")
-
-        rows = self._asset_rows_for_path(filename)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["prompt"], "second prompt")
-        self.assertEqual(rows[0]["size"], image_file.stat().st_size)
+        first=self._run_builtin_image(result, prompt="first prompt")
+        second=self._run_builtin_image(result, prompt="second prompt")
+        rows=list_assets(limit=10)
+        self.assertEqual(len(rows),2)
+        self.assertNotEqual(first["data"][0]["url"],second["data"][0]["url"])
+        by_job={row["job_id"]:row for row in rows}
+        for answer,prompt in ((first,"first prompt"),(second,"second prompt")):
+            row=by_job[answer["job_id"]]
+            self.assertEqual(row["prompt"],prompt)
+            self.assertEqual(row["size"],image_file.stat().st_size)
+            self.assertEqual(Path(answer["data"][0]["local_path"]).read_bytes(),PNG)
 
     def test_video_generation_with_local_path_writes_video_asset(self) -> None:
         filename = "generated-video.mp4"
         video_file = self.output_dir / filename
-        video_file.write_bytes(b"fake video bytes")
+        video_file.write_bytes(MP4)
         video_result = {
             "task_id": "asset-video-task",
             "status": "completed",

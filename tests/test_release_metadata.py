@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 import unittest
+
+import yaml
 from pathlib import Path
 
 
@@ -22,17 +24,34 @@ class ReleaseMetadataTest(unittest.TestCase):
         tag = f"v{version}"
 
         manifest = _text("packaging/fnos/AngeMedia/manifest")
-        self.assertRegex(manifest, rf"(?m)^version\s*=\s*{re.escape(version)}\s*$")
+        self.assertEqual(re.findall(r"(?m)^version\s*=\s*(\S+)\s*$", manifest), [version])
         self.assertIn(f"API · {tag}", _text("app/www/api_docs.html"))
-        self.assertIn(f"version: {tag}", _text("SKILL.md"))
-        self.assertIn(f"version: {tag}", _text("skill/SKILL.md"))
-        self.assertIn(f"## [{tag}]", _text("CHANGELOG.md"))
-        self.assertIn(f"validated for {tag}", _text("README.md"))
-        self.assertIn(f"{tag} 验证过", _text("README_CN.md"))
-        self.assertIn(f"validated fnOS {tag} runtime", _text("requirements.lock"))
+        for path in ("SKILL.md", "skill/SKILL.md"):
+            text = _text(path)
+            self.assertEqual(re.findall(r"(?m)^version:\s*(\S+)\s*$", text), [tag], path)
+        changelog_versions = re.findall(r"(?m)^## \[v(\d+\.\d+\.\d+)\]", _text("CHANGELOG.md"))
+        self.assertTrue(changelog_versions)
+        self.assertEqual(changelog_versions[0], version)
+        self.assertEqual(len(changelog_versions), len(set(changelog_versions)))
+        self.assertIn(f"**Source version: {tag}**", _text("README.md"))
+        self.assertIn(f"**源码版本：{tag}**", _text("README_CN.md"))
+        self.assertIn(f"# Pinned Python dependencies for AngeMedia {tag}.", _text("requirements.lock"))
 
-        for path in ("docker-compose.yml", "templates/docker-compose.yml"):
-            self.assertIn(f"angemedia-gateway:{tag}-local", _text(path), path)
+        for locale in ("en-US", "zh-CN"):
+            locale_file = _text(f"packaging/fnos/AngeMedia/i18n/{locale}")
+            self.assertEqual(re.findall(r'(?m)^changelog="(v\d+\.\d+\.\d+)[:：]', locale_file), [tag], locale)
+
+        for path, names in (
+            ("docker-compose.yml", {"api", "worker", "dispatcher"}),
+            ("templates/docker-compose.yml", {"angemedia-gateway"}),
+        ):
+            services = yaml.safe_load(_text(path))["services"]
+            images = {name: service["image"] for name, service in services.items()
+                      if service.get("image", "").startswith("${ANGEMEDIA_IMAGE")}
+            self.assertEqual(images, {
+                name: f"${{ANGEMEDIA_IMAGE:-angemedia-gateway:{tag}-local}}"
+                for name in names
+            }, path)
 
     def test_shipping_install_paths_use_locked_dependencies(self) -> None:
         dockerfile = _text("Dockerfile")
@@ -66,6 +85,16 @@ class ReleaseMetadataTest(unittest.TestCase):
         self.assertIn("angemedia-gateway-${{ github.ref_name }}.tar.gz", release)
         self.assertIn("angemedia-skill-${{ github.ref_name }}.tar.gz", release)
         self.assertIn("softprops/action-gh-release@v2", release)
+
+    def test_release_stages_assets_only_after_the_version_image_is_ready(self) -> None:
+        jobs = yaml.safe_load(_text(".github/workflows/release.yml"))["jobs"]
+        publisher, = [job for job in jobs.values() if any(
+            step.get("uses", "").startswith("softprops/action-gh-release@") for step in job.get("steps", [])
+        )]
+        image_job, = [name for name, job in jobs.items() if job.get("uses") == "./.github/workflows/docker.yml"]
+        self.assertIn(image_job, publisher["needs"])
+        draft, = [step for step in publisher["steps"] if step.get("uses", "").startswith("softprops/action-gh-release@")]
+        self.assertIs(draft["with"]["draft"], True)
 
     def test_fnos_fresh_install_uses_local_queue_without_redis_app_dependency(self) -> None:
         manifest = _text("packaging/fnos/AngeMedia/manifest")

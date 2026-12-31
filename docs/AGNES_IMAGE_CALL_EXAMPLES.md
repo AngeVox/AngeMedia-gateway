@@ -32,7 +32,9 @@
 
 ## 三、单图 / 多图参考
 
-统一请求可以使用旧 `image` 字段，也可以使用新的有序 `reference_images[]`；Agnes adapter 会安全物化网关自有资产或 data URL，并按 Agnes 当前数组格式发送。总数最多 4 张。
+工作台只接受已上传的图片或素材库中的图片，不能直接粘贴公网链接。最多可用 4 张；同时使用两种来源时，素材库中的图片在前，本次上传的图片在后。
+
+通过同步 API 调用时，可以传单张 `image` 或有序的 `reference_images` 数组，也兼容旧的 `images` 字段。如果同时使用，网关按上述字段顺序发送，合计不超过 4 张。
 
 ```json
 {
@@ -59,7 +61,7 @@
 }
 ```
 
-`/uploads/*`、`/generated/*`、安全 data URL 和允许的公开 URL 会继续经过现有参考图安全边界；不要绕过 materialization / SSRF / 大小限制。
+同步 API 除了接受 `/uploads/*` 和 `/generated/*` 图片，还可按模型要求接收有效的图片 data URL 或公开图片链接。工作台后台任务不会下载外部链接；若图片在别处，请先保存到本地再上传。
 
 ## 四、Agnes Image 2.0 兼容调用
 
@@ -99,11 +101,11 @@
 | Agnes Image 2.1 | 与当前 2.5 接入合同一致 | 与当前 2.5 接入合同一致 |
 | Agnes Image 2.0 | `prompt`、`size`、`seed`、`response_format` | 前述参数 + `image` / `reference_images` |
 
-`mask`、`strength`、`negative_prompt`、`guidance_scale`、`num_inference_steps` 等没有进入当前 Agnes 发布合同。需要接入时必须先取得真实上游证据。
+`mask`、`strength`、`negative_prompt`、`guidance_scale`、`num_inference_steps` 等参数暂不支持，请不要传入。
 
 ## 七、模型选择
 
 - 新 Agnes 图片请求：优先 `agnes-image` / `agnes-2.5`。
 - 旧 2.1 / 2.0 调用仍可继续使用。
 - 需要固定随机种子：当前显式选择 `agnes-2.0`。
-- Agnes 图片不进入默认免费降级链，必须显式选择。
+- 使用 Agnes 图片时，请直接选择 Agnes 型号。

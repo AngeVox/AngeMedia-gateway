@@ -5,20 +5,33 @@ from typing import Any, Optional
 
 from . import config as C
 from .providers.base import RouteTarget
-from .model_routes import catalog_default_image_chain, catalog_image_aliases, resolve_image_target
+from .providers.catalog.schema import ModelCatalogEntry, ProviderCatalog
+from .providers.catalog.snapshot import get_catalog
+from .model_routes import (
+    InvalidModelSelector, catalog_default_image_chain, catalog_image_aliases,
+    resolve_catalog_selection, resolve_image_target,
+)
 from .providers.parsers import parse_size
 from .schemas import EnhanceRequest, RouteRequest
 from .repositories.settings import builtin_provider_enabled
 from .video_models import DEFAULT_AGNES_VIDEO_MODEL, agnes_video_profile
+from .video_route_params import video_image_limit, video_route_mode, video_route_params
 
-MODEL_ALIASES = catalog_image_aliases()
-# 保留既有通用别名的环境变量覆盖；具体目录ID始终表示对应型号。
-MODEL_ALIASES.update({
-    "pollinations": RouteTarget("pollinations", C.POLLINATIONS_DEFAULT_MODEL),
-    "openai-image": RouteTarget("openai_image", C.OPENAI_IMAGE_MODEL),
-    "agnes-image": RouteTarget("agnes_image", C.AGNES_IMAGE_MODEL),
-})
-DEFAULT_CHAIN = catalog_default_image_chain()
+
+def image_aliases(catalog: ProviderCatalog | None = None) -> dict[str, RouteTarget]:
+    """已选目录提供别名，三个通用入口仍遵循本机配置，不改变具体型号。"""
+    aliases = catalog_image_aliases(catalog)
+    aliases.update({
+        "pollinations": RouteTarget("pollinations", C.POLLINATIONS_DEFAULT_MODEL),
+        "openai-image": RouteTarget("openai_image", C.OPENAI_IMAGE_MODEL),
+        "agnes-image": RouteTarget("agnes_image", C.AGNES_IMAGE_MODEL),
+    })
+    return aliases
+
+
+def _image_target(selector: str) -> RouteTarget:
+    catalog = get_catalog()
+    return resolve_image_target(selector, image_aliases(catalog), catalog=catalog)
 
 
 def route_target_enabled(target: RouteTarget) -> bool:
@@ -34,9 +47,9 @@ ANIME_TRIGGERS = ("二次元", "动漫", "动画风", "插画", "anime", "manga"
 
 def resolve_chain(model: Optional[str]) -> list[RouteTarget]:
     if not model:
-        return [target for target in DEFAULT_CHAIN if route_target_enabled(target)]
+        return [target for target in catalog_default_image_chain() if route_target_enabled(target)]
 
-    target = resolve_image_target(model, MODEL_ALIASES)
+    target = _image_target(model)
     return [target] if route_target_enabled(target) else []
 
 
@@ -115,54 +128,60 @@ def should_enhance_prompt(prompt: str, strength: str) -> bool:
 
 
 def enhance_prompt_text(req: EnhanceRequest) -> tuple[str, bool, str]:
-    media_type = infer_media_type(req.prompt, req.media_type)
-    original = req.prompt.strip()
-    if not should_enhance_prompt(original, req.strength):
-        return original, False, "当前提示词可直接生成；如需更强风格、镜头、光影或负面限制，可以继续扩写。"
+    # Compatibility helper; use the same conservative offline draft path rather
+    # than appending a second, independent set of style/camera defaults.
+    from .services.prompt_enhancer import enhance_prompt
+    draft = enhance_prompt(req)
+    note = next(iter(draft["warnings"] or draft["notes"]), "提示词已准备，请核对原稿。")
+    return draft["model_prompt_en"], draft["changed"], note
 
-    negative = req.negative_prompt or "水印、低清晰度、畸形、错误文字"
-    if media_type == "video":
-        enhanced = (
-            f"{original}。画面要求：主体动作清晰，运动自然连贯，镜头稳定，有轻微电影感推进或跟随；"
-            "保留用户原始情绪和氛围，不要只堆技术镜头参数；光影自然，时间推进顺滑，画面无明显跳变。"
-        )
-        return enhanced, True, "已补充视频镜头、运动、节奏和氛围信息，并保留原始语义。"
 
-    style = req.style or "高质量视觉"
-    enhanced = (
-        f"{style}，{original}，主体清晰，构图完整，光影层次丰富，色彩协调，细节自然，"
-        f"适合高质量图片生成。不要：{negative}。"
-    )
-    return enhanced, True, "已补充主体、构图、光影、质感和负面限制。"
+def _video_model_preview(req: RouteRequest, entry: ModelCatalogEntry, input_mode: str) -> dict[str, Any]:
+    profile = agnes_video_profile(entry.provider_model) if entry.provider == "agnes_video" else None
+    mode = video_route_mode(input_mode, profile)
+    params, unsupported_size = video_route_params(entry, size=req.size, mode=mode)
+    warnings = []
+    if unsupported_size:
+        # Preserve the public preview’s default-size fallback and explain the change.
+        params["size"] = entry.param_specs["size"].default
+        warnings.append("所选尺寸不支持，已显示该型号的默认尺寸。")
+    limit = video_image_limit(entry, profile, mode)
+    if limit is not None and len(req.images or []) > limit:
+        warnings.append(f"此模式最多支持 {limit} 张参考图。")
+    if input_mode == "reference" and mode != "reference":
+        warnings.append("此型号没有通用参考图模式，请选择首尾帧。")
+    return {
+        "media_type": "video", "model": entry.provider_model, "provider": entry.provider,
+        "input_mode": input_mode, **params,
+        "prompt_enhancement_recommended": should_enhance_prompt(req.prompt, "auto"),
+        "warnings": warnings,
+        "notes": ("Agnes Video 2.5 需要账号具备对应模型权限；参考媒体使用公开 http(s) URL，具体类型和数量以型号合同为准。"
+                  if profile else "请使用对应渠道提交视频任务，并核对账户权限。"),
+    }
 
 
 def build_route_response(req: RouteRequest) -> dict[str, Any]:
+    selector = (req.requested_model or "").strip()
+    if req.requested_model is not None and (
+        not selector or len(req.requested_model) > 512 or any(ord(c) < 32 for c in req.requested_model)
+    ):
+        raise InvalidModelSelector("模型标识为空或格式无效")
+    entry = resolve_catalog_selection(selector, "video") if selector and req.media_type != "image" else None
     media_type = infer_media_type(req.prompt, req.media_type)
+    if req.media_type == "auto" and selector:
+        if entry and resolve_catalog_selection(selector, "image"):
+            raise InvalidModelSelector("模型标识对应多种媒体，请指定图片或视频。")
+        # Unmatched selectors go through the regular image resolver (including custom/scoped models),
+        # never through the implicit legacy video default. The prompt cannot override a selection.
+        media_type = "video" if entry else "image"
     images = req.images or []
 
     if media_type == "video":
         input_mode = infer_video_input_mode(req.prompt, images)
-        requested_video_model = str(req.requested_model or "").strip()
-        if profile := agnes_video_profile(requested_video_model):
-            mode = {
-                "t2v": "text",
-                "first_frame": "reference",
-                "first_last_frame": "keyframe",
-                "reference": "reference",
-            }.get(input_mode, "text")
-            requested_size = str(req.size or "").strip().upper()
-            size = requested_size if requested_size in profile.sizes else "720P"
-            return {
-                "media_type": "video",
-                "model": profile.model,
-                "input_mode": input_mode,
-                "mode": mode,
-                "seconds": "5",
-                "size": size,
-                "aspect_ratio": "16:9",
-                "prompt_enhancement_recommended": should_enhance_prompt(req.prompt, "auto"),
-                "notes": "Agnes Video 2.5 需要账号具备对应模型权限；参考媒体使用公开 http(s) URL，具体类型和数量以型号合同为准。",
-            }
+        if selector and not entry:
+            raise InvalidModelSelector("无法唯一识别视频模型；请使用目录中的型号、别名或带渠道的模型标识。")
+        if entry and not (entry.provider == "agnes_video" and entry.provider_model == DEFAULT_AGNES_VIDEO_MODEL):
+            return _video_model_preview(req, entry, input_mode)
 
         width, height = 1152, 768
         requested_size = str(req.size or "").strip().lower()
@@ -173,6 +192,7 @@ def build_route_response(req: RouteRequest) -> dict[str, Any]:
                 width, height = 1152, 768
         return {
             "media_type": "video",
+            "provider": "agnes_video",
             "model": DEFAULT_AGNES_VIDEO_MODEL,
             "input_mode": input_mode,
             "mode": "keyframes" if input_mode == "first_last_frame" else None,
@@ -188,7 +208,7 @@ def build_route_response(req: RouteRequest) -> dict[str, Any]:
     size = req.size or choose_default_size(req.prompt, media_type)
     model = choose_image_model(req.prompt, req.requested_model)
     if model and not model.startswith("custom:"):
-        resolve_image_target(model, MODEL_ALIASES)
+        _image_target(model)
     return {
         "media_type": "image",
         "model": model,

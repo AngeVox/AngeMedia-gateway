@@ -1,6 +1,6 @@
 [common]
-desc="<p>AngeMedia connects multiple image and video generation providers through one gateway on your NAS. Use Web Studio to generate media and manage jobs and results, or call the gateway from AI agents, automation scripts, and third-party tools through an OpenAI-compatible API or Gateway API Key. AngeMedia does not run local models; it handles Provider integration, job queues, result storage, and unified management.</p><p>Provider availability, quotas, rate limits, and billing depend on each service. No local GPU is required.</p><p><a href="https://www.777196.xyz/posts/ai-agent-image-proxy-gateway-prompt-routing" target="_blank">Read the Provider API key and setup guide</a></p>"
-changelog="v0.2.15: Simplifies the image and video creation pages, restores ModelScope text-to-image options, and explains when Agnes rejects a video request because its queue is full."
+desc="<p>Generate images and videos on your NAS with the providers you connect. Choose reference images, follow jobs and download the results in Studio. No local GPU is needed. Add your API key in Channels; model access, quota and pricing depend on your provider account.</p><p><a href='https://blog.angehub.com/posts/ai-agent-image-proxy-gateway-prompt-routing'>Provider key and setup guide</a></p>"
+changelog="v0.2.16: Choose the modern or classic Studio layout and find references by original filename. The assistant prepares a proposal before you confirm generation. Recheck channel connections after upgrading. Older SDKs using admin cookies must send the session context. To roll back, restore the full pre-upgrade backup."
 
 [install]
 stepTitle="Basic Configuration"
@@ -20,16 +20,16 @@ adminPasswordLenMsg="The password must be 8 to 128 characters"
 gatewayKeyLabel="Generate Gateway API Key Automatically"
 
 [config]
-description="Update the Web Studio port and reset the administrator username and password. Queue backend and Provider settings remain unchanged."
+description="Saving resets the administrator username and password and revokes existing sign-in sessions, even if you only change the Web Studio port. Queue backend and Provider settings remain unchanged."
 adminDescription="This is the administrator credential recovery entry. Saving updates the account and password, revokes old sessions, and backs up the database first."
 
 [upgrade]
 description="The upgrade preserves the current Web Studio port, queue backend, administrator credentials, and Provider configuration. Existing Redis/Celery deployments are not switched automatically."
-adminDescription="Stop writes and back up the database, settings, and media before upgrading. The application updates the database schema at startup and keeps the administrator credentials and Gateway API keys."
+adminDescription="Stop writes and back up the database, settings and media (including shared folders) before upgrading. The application updates the database schema at startup and keeps administrator credentials and Gateway API keys. Recheck provider connections after upgrading. To roll back, restore the full pre-upgrade backup with the old version."
 
 [uninstall]
 stepTitle="Confirm Uninstall"
-helpText="Choose whether to keep AngeMedia data. The database, generated media, uploaded media, and logs are kept by default."
+helpText="By default, AngeMedia does not delete your data. Choosing Delete clears the database, generated and uploaded media, logs, runtime files and Python environment in the package data directory. AngeMedia does not directly delete other shared folders or settings directories; the system app manager may handle them separately. Back up first and check your data after uninstalling."
 label="Data Handling"
-option1Label="Keep Application Data"
-option2Label="Delete Application Data Permanently"
+option1Label="Keep Application Data (No App-Side Deletion)"
+option2Label="Permanently Delete Data in the Package Data Directory"

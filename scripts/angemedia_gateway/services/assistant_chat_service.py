@@ -55,21 +55,21 @@ def _search_kb(message: str, *, limit: int = 4) -> list[dict[str, str]]:
 def _format_answer(message: str, hits: list[dict[str, str]], language: str) -> str:
     if not hits:
         return (
-            "当前只能提供有限的本地资料，尚不能确定你想完成的具体目标；"
-            "你可以补充具体页面、任务 ID、渠道或错误信息。"
+            "本地公开资料中没有找到这项说明，不代表这个功能或模型不存在。"
+            "你可以补充对应页面、模型名称、任务编号或错误提示，我再帮你核对。"
             if language == "zh"
-            else "Only limited local knowledge is available. Please clarify your goal, or share the page, job id, channel, or error."
+            else "I found no matching local documentation. That does not establish that a feature or model is absent. Share a page, model, job ID or error so I can help check."
         )
     if language == "zh":
         lines = ["基于本地 AngeMedia 知识库，我建议这样处理："]
         for hit in hits:
             lines.append(f"- {hit['summary']}")
-        lines.append("我不会调用外网，也不会返回密钥、原始响应、签名 URL 或本地路径。")
+        lines.append("本次仅查询了随应用提供的公开资料。")
         return "\n".join(lines)
     lines = ["Based on the bundled AngeMedia knowledge base:"]
     for hit in hits:
         lines.append(f"- {hit['summary']}")
-    lines.append("I did not call the web and will not expose keys, raw responses, signed URLs, or local paths.")
+    lines.append("This answer uses the bundled local documentation.")
     return "\n".join(lines)
 
 
@@ -81,7 +81,35 @@ def _format_tool_answer(
 ) -> str:
     useful = [item for item in tool_results if item.get("tool") != "local_knowledge_base"]
     if not useful:
-        return _format_answer(message, hits, language)
+        answer = _format_answer(message, hits, language)
+        for result in tool_results:
+            data = result.get("data")
+            if not isinstance(data, dict):
+                continue
+            overview = data.get("catalog_overview")
+            if isinstance(overview, dict):
+                for media_type, label in (("image", "图片模型" if language == "zh" else "Image models"),
+                                          ("video", "视频模型" if language == "zh" else "Video models")):
+                    names = [_safe_text(item.get("name"), limit=100) for item in overview.get("models", [])
+                             if isinstance(item, dict) and item.get("media_type") == media_type]
+                    if names:
+                        answer += f"\n{label}：{'、'.join(names)}"
+                answer += ("\n这是当前目录中的可选型号，不表示账号已获得生成权限。"
+                           if language == "zh" else "\nThese are selectable catalog entries, not verified account access.")
+                if overview.get("truncated"):
+                    answer += ("\n还有其他目录项，可查询具体媒体类型或型号。"
+                               if language == "zh" else "\nMore catalog entries exist; ask about a specific media type or model.")
+            identity = data.get("assistant_identity")
+            if not isinstance(identity, dict):
+                continue
+            alias = _safe_text(identity.get("configured_model_alias"), limit=160)
+            if alias:
+                answer += (
+                    f"\n当前配置的模型名称是 {alias}；这不是对上游实际底层模型的验证。"
+                    if language == "zh" else f"\nThe configured model alias is {alias}; this does not verify the underlying model."
+                )
+            break
+        return answer
     lines: list[str] = []
     for item in useful:
         tool = str(item.get("tool") or "")
@@ -175,11 +203,32 @@ def _format_tool_answer(
                 lines.append((f"已读取 {len(channels)} 个渠道的安全摘要。" if language == "zh" else f"Read {len(channels)} safe channel summaries."))
         elif tool == "catalog_model_capabilities":
             caps = data.get("capabilities") if isinstance(data.get("capabilities"), dict) else {}
-            supported = [name for name, enabled in caps.items() if enabled]
+            names = {"text_to_image": "文生图", "image_to_image": "图生图", "image_edit": "图片编辑",
+                     "text_to_video": "文生视频", "image_to_video": "图生视频"}
+            supported = [names.get(name, name) if language == "zh" else name.replace("_", " ")
+                         for name, enabled in caps.items() if enabled]
             if language == "zh":
-                lines.append(f"模型 {data.get('model_id')} 已声明能力：{', '.join(supported) if supported else '无'}。")
+                lines.append(f"模型 {data.get('display_name') or data.get('model_id')} 声明支持：{', '.join(supported) if supported else '暂无'}。")
             else:
-                lines.append(f"Model {data.get('model_id')} declares: {', '.join(supported) if supported else 'none'}.")
+                lines.append(f"Model {data.get('display_name') or data.get('model_id')} declares: {', '.join(supported) if supported else 'none'}.")
+            profile = data.get("video_contract")
+            if isinstance(profile, dict):
+                sizes = " / ".join(profile.get("sizes", []))
+                images, audios, videos, total = (profile.get(key) for key in ("max_images", "max_audios", "max_videos", "max_total"))
+                if all(type(value) is int for value in (images, audios, videos, total)):
+                    lines.append(
+                        f"目录规格：{sizes}；参考图片最多 {images} 张、音频 {audios} 条、视频 {videos} 段，总计不超过 {total} 项。"
+                        if language == "zh" else f"Catalog limits: {sizes}; at most {images} image, {audios} audio and {videos} video references, {total} in total.")
+            policy = data.get("policy")
+            if isinstance(policy, dict):
+                if policy.get("review_status") == "review_due":
+                    lines.append("上次公开资料已经到了复核时间，需要核对最新官方说明。" if language == "zh"
+                                 else "The public documentation review is due; check the latest official sources.")
+                if policy.get("reviewed_lifecycle") == "legacy_unverified":
+                    lines.append("这是兼容保留的旧型号，当前是否可用未验证，不能据此断言下线。" if language == "zh"
+                                 else "This legacy model remains for compatibility; current availability is unverified and retirement is not established.")
+            lines.append("以上是目录记录，不代表当前账号已获得权限或成功生成。" if language == "zh"
+                         else "These are catalog declarations, not verified account access or generation success.")
         else:
             lines.append(_safe_text(item.get("summary"), limit=240))
     if hits:
@@ -258,6 +307,9 @@ async def build_assistant_chat_reply(payload: dict[str, Any]) -> dict[str, Any]:
         skill_id, hits, tool_results, skill_context = await _prepare_tool_context(message, timeline)
         timeline.append(_event(language, "llm_chat", "LLM 未启用或未配置，已使用安全工具/本地知识回退", "LLM disabled or not configured; used safe tool/KB fallback", status="skipped"))
         answer = _natural_text(_format_tool_answer(message, hits, language, tool_results))
+        if skill_id == "channel_config_advisor":
+            answer += ("\n未运行主动探测。如需测试渠道，请在渠道设置页手动选择“测试连接”。" if language == "zh"
+                       else "\nNo active probe was run. To test a channel, choose Test Connection in its settings.")
 
     assistant_message = add_assistant_message(
         uuid.uuid4().hex,

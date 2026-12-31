@@ -170,13 +170,15 @@ class JobSubmissionIdentityTest(RunFixture, unittest.TestCase):
         self.assertEqual(self.admit(key).job['id'], first.job['id'])
 
     def test_retention_cleanup_preserves_the_small_submission_tombstone(self):
-        from angemedia_gateway.services.maintenance_retention import retention_cleanup
+        from angemedia_gateway.services.cleanup_scope import RetentionSelection, build_plan, apply_plan
         key = self.key(); result = self.admit(key)
         update_job_status(result.job['id'], status='failed')
         with closing(db_connect()) as conn:
             conn.execute("UPDATE jobs SET updated_at='2000-01-01T00:00:00+00:00' WHERE id=?", (result.job['id'],))
             conn.execute("UPDATE assistant_sessions SET updated_at='2000-01-01T00:00:00+00:00' WHERE id=?", (self.session,))
-        retention_cleanup({'confirm': 'CLEAN_OLD_RECORDS', 'older_than_days': 1})
+        with db_transaction(immediate=True) as conn:
+            plan = build_plan(conn, 'retention', RetentionSelection(older_than_days=1))
+            apply_plan(conn, plan)
         self.assertIsNone(get_job(result.job['id']))
         with self.assertRaises(JobSubmissionGone): self.admit(key)
         self.assertEqual(self.counts()[-1], 1)

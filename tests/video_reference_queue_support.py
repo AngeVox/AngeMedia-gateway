@@ -41,9 +41,9 @@ class ReferenceQueueFixture(VideoOriginFixture):
                 on_prepare(request)
                 return await prepare(request)
             provider._prepare_runtime_request = change
-        request = AsyncMock(side_effect=[{'video_id': task_id, 'status': 'queued'},
-            {'status': 'completed', 'video_url': 'https://example.invalid/complete.mp4'},
-            {'status': 'completed', 'video_url': 'https://example.invalid/complete.mp4'}])
+        request = AsyncMock(side_effect=[{'video_id': task_id, 'task_id': task_id+'-async', 'status': 'queued'},
+            {'status': 'completed', 'url': 'https://example.invalid/complete.mp4'},
+            {'status': 'completed', 'url': 'https://example.invalid/complete.mp4'}])
         self.enterContext(patch.object(provider, '_request_json', new=request))
         uploads = []
         def relay_http(message):
@@ -57,8 +57,8 @@ class ReferenceQueueFixture(VideoOriginFixture):
         worker = runtime.registry.get('video_submit').__self__
         worker.executor = VideoExecutionService(provider=provider)
         import_original = worker.asset_importer.import_completed
-        async def import_unique(task, result):
-            imported = await import_original(task, result)
+        async def import_unique(task, result, *, storage_id):
+            imported = await import_original(task, result, storage_id=storage_id)
             path = self.output/(hashlib.sha256(task.encode()).hexdigest()[:16]+'.mp4')
             path.write_bytes(Path(imported.result['local_path']).read_bytes())
             return VideoAssetImportResult({**imported.result, 'local_path': str(path),

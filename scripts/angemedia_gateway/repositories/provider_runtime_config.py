@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+from dataclasses import dataclass
 import re
 import sqlite3
 from typing import Any
@@ -41,6 +42,32 @@ def get_provider_runtime_config(provider_id: str) -> dict[str, Any] | None:
     if item.get("enabled") is not None:
         item["enabled"] = bool(item["enabled"])
     return item
+
+
+@dataclass(repr=False, frozen=True)
+class ProviderDisplayRows:
+    """Private to one admin projection; may contain credentials. Never use as an execution cache."""
+    overrides: dict[str, dict[str, Any]]
+    settings: dict[str, str]
+    evidence: dict[str, dict[str, Any]]
+
+
+def read_display_rows(provider_ids: tuple[str, ...], setting_keys: tuple[str, ...]) -> ProviderDisplayRows:
+    """Materialize only the requested provider rows in one short SQLite read transaction."""
+    if not provider_ids:
+        return ProviderDisplayRows({}, {}, {})
+    ids_sql = ",".join("?" for _ in provider_ids)
+    keys_sql = ",".join("?" for _ in setting_keys)
+    with closing(db_connect()) as conn:
+        conn.execute("BEGIN")
+        overrides = {r["provider_id"]: dict(r) for r in conn.execute(
+            f"SELECT provider_id, enabled, api_key, base_url_override, default_model_override, updated_at "
+            f"FROM provider_runtime_configs WHERE provider_id IN ({ids_sql})", provider_ids)}
+        settings = {r["key"]: str(r["value"]) for r in conn.execute(
+            f"SELECT key, value FROM config WHERE key IN ({keys_sql})", setting_keys)}
+        evidence = {r["provider_id"]: dict(r) for r in conn.execute(
+            f"SELECT * FROM provider_connection_evidence WHERE provider_id IN ({ids_sql})", provider_ids)}
+    return ProviderDisplayRows(overrides, settings, evidence)
 
 
 def update_provider_runtime_config(

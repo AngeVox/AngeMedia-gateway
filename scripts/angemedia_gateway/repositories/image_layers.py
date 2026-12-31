@@ -63,7 +63,25 @@ def layer_asset_group(asset: dict) -> dict | None:
     return {"job_id": member[1], "z_index": int(member[2])}
 
 
-def generated_file_visible(path: Path) -> bool:
+def prime_layer_publication(assets, *, conn=None):
+    """Annotate internal page rows in one indexed query; never expose this hint to the client."""
+    groups = [(asset, group["job_id"]) for asset in assets if (group := layer_asset_group(asset))]
+    if not groups:
+        return
+    ids = sorted({group for _, group in groups})
+    placeholders = ",".join("?" for _ in ids)
+    query = f"SELECT job_id FROM image_layer_receipts WHERE state='published' AND job_id IN ({placeholders})"
+    if conn is None:
+        with closing(db_connect()) as connection:
+            result = connection.execute(query, ids).fetchall()
+    else:
+        result = conn.execute(query, ids).fetchall()
+    published = {r[0] for r in result}
+    for asset, group in groups:
+        asset["_layer_published"] = group in published
+
+
+def generated_file_visible(path: Path, *, catalog_row=None) -> bool:
     """普通输出走原路径，分层成员须已与整个清单一起提交。"""
     relative = path.relative_to(C.OUTPUT_DIR.resolve()).as_posix()
     if not is_layer_relative_path(relative):
@@ -71,6 +89,9 @@ def generated_file_visible(path: Path) -> bool:
     parts = relative.split("/")
     if len(parts) != 3:
         return False
+    if catalog_row is not None and "_layer_published" in catalog_row:
+        return (catalog_row.get("storage_area") == "output" and catalog_row.get("relative_path") == relative
+                and catalog_row["_layer_published"] is True)
     with closing(db_connect()) as conn:
         return conn.execute(
             "SELECT 1 FROM assets WHERE storage_area='output' AND relative_path=? "

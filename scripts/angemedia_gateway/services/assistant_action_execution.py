@@ -11,6 +11,7 @@ from ..db.readonly_scope import readonly_database
 from ..job_submission import submission_intent_hash
 from ..media_execution_scope import MediaExecutionRejected, MediaExecutionSnapshot, media_execution_scope
 from ..providers.runtime_config import resolve_live_provider_runtime_config
+from ..providers.catalog.snapshot import LEGACY_V5_DIGEST, catalog_scope, get_snapshot
 from ..providers.transport_config import resolve_live_provider_transport
 from ..reference_images import freeze_image_references as _freeze_references
 from ..repositories.assistant_action_execution import load_grant
@@ -84,6 +85,10 @@ def _prepare_snapshot(path, job, phase, resources, target=None):
             else:
                 if phase not in {'submit', 'followup'}:
                     raise MediaExecutionRejected('action_execution_phase_invalid')
+                pin = current.get('catalog_digest')
+                # Keep this scope for the final live permission checks and outbound adapter.
+                resources.enter_context(catalog_scope(pin or LEGACY_V5_DIGEST, path=path))
+                get_snapshot()  # Also require the exact artifact on receipt-only followups.
                 connections = json.loads(grant['connections_json'])
                 if phase == 'followup':
                     # 中转仅用于首次上传，受理后的取回不再依赖中转配置或参考图。
@@ -94,10 +99,18 @@ def _prepare_snapshot(path, job, phase, resources, target=None):
                             raise MediaExecutionRejected('action_execution_target_changed')
                 body = None
                 if phase == 'submit':
-                    payload = json.loads(current['input_json'])
+                    if current['kind']=='image':
+                        from ..repositories.image_execution_payloads import load_image_payload
+                        payload = load_image_payload(current)
+                    else:
+                        payload = json.loads(current['input_json'])
                     candidate = ActionPreparer(path).prepare(current['kind'], payload['request'])
                     body = candidate.body()
-                    if not body['review']['allowed'] or not hmac.compare_digest(candidate.digest, grant['binding_digest']):
+                    if not pin:
+                        # v5 grants did not contain a catalog digest. Reproduce only their
+                        # exact original review using the known v5 contract, not active data.
+                        body['admission'].pop('catalog_digest', None)
+                    if not body['review']['allowed'] or not hmac.compare_digest(submission_intent_hash(body), grant['binding_digest']):
                         raise MediaExecutionRejected('action_execution_conditions_changed')
                 references = _freeze_references(body['review']['references'], resources) if body else {}
                 runtimes, custom, relay, transports = _capture_connections(connections)

@@ -8,7 +8,7 @@ from typing import Any
 from .job_sanitizer import sanitize_error_text, sanitize_job_value
 
 
-def sanitize_assistant_text(value: Any, *, limit: int = 4000) -> str:
+def sanitize_assistant_text(value: Any, *, limit: int = 4000, preserve_whitespace: bool = False) -> str:
     text = sanitize_error_text(str(value or ""), limit=limit) or ""
     text = re.sub(r"(?<![A-Za-z0-9])/(?:root|home|tmp|var|mnt|vol\d*|app)(?:/[^\s,;，。)]*)?", "[redacted local path]", text)
     text = re.sub(r"\bAuthorization\b(?:\s*:\s*Bearer\s+[A-Za-z0-9_.-]+)?", "[redacted auth]", text, flags=re.I)
@@ -16,6 +16,8 @@ def sanitize_assistant_text(value: Any, *, limit: int = 4000) -> str:
     text = re.sub(r"data:[A-Za-z0-9.+/-]+;base64,(?:[A-Za-z0-9+/=_-]+|<redacted-data-url>)", "[redacted data url]", text, flags=re.I)
     text = re.sub(r"\b[A-Za-z]:\\[^\s,;，。]+", "[redacted local path]", text)
     text = re.sub(r"request_hash\s*[:=]\s*[A-Za-z0-9_.:-]+", "[redacted hash]", text, flags=re.I)
+    if preserve_whitespace:
+        return text[:limit]
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = re.sub(r"[ \t\f\v]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)

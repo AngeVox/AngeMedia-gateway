@@ -21,6 +21,9 @@ def _files(root: Path) -> dict[str, str]:
 
 
 class SkillDocsSyncTest(unittest.TestCase):
+    def test_standalone_skill_ships_project_license(self) -> None:
+        self.assertEqual((ROOT / "skill" / "LICENSE").read_bytes(), (ROOT / "LICENSE").read_bytes())
+
     def test_bundled_skill_docs_exactly_match_canonical_docs(self) -> None:
         self.assertEqual(_files(BUNDLED), _files(CANONICAL))
 

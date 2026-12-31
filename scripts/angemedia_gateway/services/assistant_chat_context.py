@@ -54,7 +54,10 @@ async def prepare_assistant_context_async(
     """Prepare context with both synchronous and asynchronous read-only tools."""
     skill = select_chat_skill(message)
     tool_executor = executor or AssistantToolExecutor()
-    calls = plan_assistant_tools(message, skill)
+    # This is the legacy fallback when the configured assistant is off/unavailable.
+    # Natural-language matching in the deterministic planner is not consent to send credentials or dial a host.
+    calls = [(name, args) for name, args in plan_assistant_tools(message, skill)
+             if name not in {"provider_connection_test", "network_probe"}]
     results: list[AssistantToolResult] = []
     for tool_name, args in calls:
         try:

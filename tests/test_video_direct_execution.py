@@ -1,4 +1,5 @@
 """提交前留下真实来源，旧同步/扩展/下载合同与已受理任务的可取回性同时保留。"""
+from video_fixture_support import MP4
 import asyncio
 import base64
 from contextlib import asynccontextmanager, closing, contextmanager
@@ -161,6 +162,61 @@ class DirectVideoExecutionTest(DirectVideoFixture, unittest.TestCase):
         self.assertEqual(get_job(job['id'])['status'],'succeeded');self.assertEqual(len(calls),2)
         self.assertEqual(list_assets(job_id=job['id']),[])
 
+    def test_legacy_receipt_waits_for_real_link_then_reuses_the_delivered_result(self):
+        url = 'https://cdn.example.test/finished.mp4'
+        provider, calls = self.provider(polls=[
+            {'status': 'completed'}, {'status': 'completed', 'url': 'not-a-link'},
+            {'status': 'completed', 'metadata': {'url': url}},
+        ])
+        provider.wait_for_video = AsyncMock(side_effect=ProviderTimeout('original wait expired'))
+        with patch.object(C, 'AUTO_DOWNLOAD_GENERATED', False):
+            with self.assertRaises(VideoJobRefreshError) as error:
+                self.create_direct(provider, wait_for_completion=True)
+            task_id, job_id = error.exception.detail['task_id'], error.exception.detail['job_id']
+            for _ in range(2):
+                observed = asyncio.run(get_video(task_id, agnes_video_provider=provider))
+                self.assertEqual((observed['status'], observed['job_status'], observed['refresh_status']),
+                                 ('running', 'running', 'output_pending'))
+                self.assertEqual(observed['provider_status'], 'completed')
+                self.assertNotIn('video_url', observed)
+                self.assertEqual(get_job(job_id)['external_task_id'], task_id)
+                self.assertEqual(list_assets(job_id=job_id), [])
+                self.assertEqual([(row['status'], row['result_url']) for row in self.histories()], [('running', '')])
+            for expected in ('completed', 'terminal'):
+                result = asyncio.run(get_video(task_id, agnes_video_provider=provider))
+                self.assertEqual((result['job_status'], result['refresh_status'], result['video_url']),
+                                 ('succeeded', expected, url))
+        self.assertEqual([row['operation'] for row in calls], ['submit', 'poll', 'poll', 'poll'])
+        self.assertEqual([(row['status'], row['result_url']) for row in self.histories()], [('completed', url)])
+        self.assertEqual(list_assets(job_id=job_id), [])
+
+    def test_synchronous_legacy_wait_can_receive_delayed_link_without_resubmitting(self):
+        url = 'https://cdn.example.test/eventual.mp4'
+        provider, calls = self.provider(polls=[{'status': 'completed'}, {'status': 'completed', 'url': url}])
+        with patch.object(C, 'AUTO_DOWNLOAD_GENERATED', False):
+            with self.assertRaises(VideoJobRefreshError) as error:
+                self.create_direct(provider, wait_for_completion=True)
+            self.assertEqual(error.exception.detail['code'], 'video_result_not_ready')
+            self.assertEqual(self.direct_rows()[0]['provider_status'], 'completed')
+            result = asyncio.run(get_video(error.exception.detail['task_id'], agnes_video_provider=provider))
+            self.assertEqual(result['video_url'], url)
+        self.assertEqual([row['operation'] for row in calls], ['submit', 'poll', 'poll'])
+        self.assertEqual(self.direct_rows()[0]['status'], 'succeeded')
+
+    def test_sync_localization_failure_keeps_job_recoverable_without_remote_fallback(self):
+        provider, calls = self.provider()
+        async def no_file(result, **kwargs):
+            return {**result, 'localized': False}
+        with patch.object(C, 'AUTO_DOWNLOAD_GENERATED', True), self.assertRaises(VideoJobRefreshError) as error:
+            self.create_direct(provider, wait_for_completion=True, localize=no_file)
+        job = get_job(error.exception.detail['job_id'])
+        self.assertEqual((job['status'], job['provider_status'], job['error_code']),
+                         ('running', 'completed', 'video_download_pending'))
+        self.assertFalse(error.exception.detail['retryable'])
+        self.assertEqual(list_assets(job_id=job['id']), [])
+        self.assertEqual(self.histories(), [])
+        self.assertEqual([row['operation'] for row in calls], ['submit', 'poll'])
+
     def test_cancelled_http_wait_is_not_upstream_cancellation_or_resubmission(self):
         provider,calls=self.provider()
         provider.wait_for_video=AsyncMock(side_effect=asyncio.CancelledError())
@@ -185,6 +241,7 @@ class DirectVideoExecutionTest(DirectVideoFixture, unittest.TestCase):
                 elif code == 'video_submit_queue_full':
                     self.assertIn('本次未受理', caught.exception.detail['human_hint'])
                 job=self.direct_rows()[-1];self.assertEqual(job['error_code'],code)
+                self.assertTrue(job['human_hint'])
                 self.assertEqual(job['status'], 'running' if code == 'video_submit_ambiguous' else 'failed')
                 self.assertNotIn('fixture-secret-text',repr(job))
                 self.assertIsNone(get_video_job_origin(job['id'])['external_task_digest'])
@@ -266,7 +323,7 @@ class DirectVideoExecutionTest(DirectVideoFixture, unittest.TestCase):
 
     def test_history_id_updates_once_through_download_pending_and_success(self):
         provider,calls=self.provider(polls=[{'status':'completed','video_url':'https://cdn.example.test/direct.mp4'}]*2)
-        result=self.create_direct(provider);path=self.output/'saved.mp4';path.write_bytes(b'fixture-video')
+        result=self.create_direct(provider);path=self.output/'saved.mp4';path.write_bytes(MP4)
         localize=AsyncMock(side_effect=[{'task_id':result['task_id'],'status':'completed','video_url':'https://cdn.example.test/direct.mp4'},
             {'task_id':result['task_id'],'status':'completed','video_url':'/generated/saved.mp4','local_path':str(path),'localized':True}])
         service=VideoJobRefreshService(poll_task_func=provider.poll_task,localize_video_result_func=localize,min_poll_interval_seconds=0)

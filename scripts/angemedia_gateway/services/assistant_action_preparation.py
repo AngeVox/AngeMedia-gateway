@@ -5,13 +5,14 @@ from contextlib import closing
 
 from pydantic import ValidationError
 
-from ..assistant_action_contract import ActionCandidate, ActionError
+from ..assistant_action_contract import ActionCandidate, ActionError, BUILTIN_IMAGE_MODEL_ONLY, IMAGE_OPERATION_FIELD_ERROR
 from ..db.connection import db_connect
 from ..db.readonly_scope import readonly_database
 from ..job_sanitizer import sanitize_error_text, sanitize_job_value
 from ..layered_images import LayeredImageRequest
 from ..schemas import ImageRequest, VideoRequest
 from ..pollinations_video import PollinationsVideoRequest
+from ..providers.catalog.snapshot import catalog_scope, get_snapshot, CatalogSnapshotUnavailable
 from ..video_models import is_agnes_video_modern
 from ..repositories.settings import get_custom_provider
 from .assistant_action_environment import environment_stamp
@@ -21,7 +22,7 @@ from .assistant_business_secrets import configured_secrets, redact_values
 from .image_job_admission import ImageJobAdmissionService
 from .layer_image_admission import prepare_layer_job
 from .video_job_admission import VideoJobAdmissionService
-from .image_execution import CustomProviderNotFound, InvalidImageRequest, NoImageProviderAvailable
+from .image_execution import BuiltinImageModelOverride, CustomProviderNotFound, InvalidImageOperationField, InvalidImageRequest, NoImageProviderAvailable
 from .video_execution import VideoProviderDisabled
 
 
@@ -36,6 +37,14 @@ class ActionPreparer:
         return self.stamp(conn) == candidate.environment_stamp and references_unchanged(candidate.checks())
 
     def prepare(self, kind, request):
+        # Keep capability review, adapter planning and the eventual worker grant on one contract.
+        try:
+            with catalog_scope(path=self.db_path):
+                return self._prepare_snapshot(kind, request, get_snapshot().digest)
+        except CatalogSnapshotUnavailable:
+            raise ActionError('action_environment_changed') from None
+
+    def _prepare_snapshot(self, kind, request, catalog_digest):
         if kind not in {'image', 'video'} or not isinstance(request, dict):
             raise ActionError('invalid_action_request')
         with readonly_database(self.db_path):
@@ -61,6 +70,9 @@ class ActionPreparer:
                         model.frame_rate = float(model.frame_rate)
                     prepared = VideoJobAdmissionService().prepare(model)
                 arguments = prepared.arguments(); effective = arguments['payload']['request']
+                if arguments.get('catalog_digest', catalog_digest) != catalog_digest:
+                    raise ActionError('action_environment_changed')
+                arguments['catalog_digest'] = catalog_digest
                 # 拒绝有损投影，不能让确认内容与worker实际读取的正文、引用不一致。
                 if sanitize_job_value(arguments['payload']) != arguments['payload'] or sanitize_error_text(arguments['prompt'], limit=8000) != arguments['prompt']:
                     raise ActionError('action_payload_not_preservable')
@@ -77,6 +89,10 @@ class ActionPreparer:
                 raise ActionError('action_provider_unavailable') from None
             except CustomProviderNotFound:
                 raise ActionError('action_provider_not_found') from None
+            except BuiltinImageModelOverride:
+                raise ActionError(BUILTIN_IMAGE_MODEL_ONLY) from None
+            except InvalidImageOperationField as exc:
+                raise ActionError(IMAGE_OPERATION_FIELD_ERROR, detail=exc.detail) from None
             except (ValidationError, InvalidImageRequest, ValueError):
                 raise ActionError('invalid_action_request') from None
             except Exception:

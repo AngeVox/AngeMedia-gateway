@@ -186,20 +186,34 @@ class JobRegenerationTest(RegenerationFixture,unittest.TestCase):
 
     def test_image_fallback_authorization_error_does_not_prove_first_provider_was_never_called(self):
         import angemedia_gateway.config as C
-        from angemedia_gateway.providers.errors import BackendUnavailable
+        from angemedia_gateway.providers.errors import BackendUnavailable, RateLimited
         from angemedia_gateway.repositories.provider_runtime_config import update_provider_runtime_config
         self.enterContext(patch.object(C,'MODELSCOPE_API_KEY','fixture-modelscope-credential-123456789'))
         for provider in ('agnes_image','openai_image','pollinations','bytedance','agnes_video'):
             update_provider_runtime_config(provider,enabled=False)
-        action=self.propose(request={'prompt':'山谷'});job=self.job(action);seen=[]
-        async def first(request,target):
-            seen.append(target.provider);set_config('ANGE_ASSISTANT_ALLOW_PAID','false')
-            raise BackendUnavailable('first submission outcome unknown')
-        runtime=self.image_runtime(providers={'siliconflow':SimpleNamespace(generate=first)})
-        self.assertEqual(runtime.handle(self.message(job['id']))['status'],'failed')
-        failed=get_job(job['id']);self.assertEqual(seen,['siliconflow']);self.assertEqual(failed['error_category'],'action_authorization')
-        self.control_error('submission_unresolved',self.regen,action,failed)
-        self.assertFalse(self.service.job_control(action['id'],access=self.alice)['regenerate']['enabled'])
+        for error, category in (
+            (BackendUnavailable('first submission outcome unknown'), 'ambiguous_submit'),
+            (RateLimited('fixture explicit rejection'), 'action_authorization'),
+        ):
+            with self.subTest(category=category):
+                set_config('ANGE_ASSISTANT_ALLOW_PAID','true')
+                action=self.propose(request={'prompt':'山谷'});job=self.job(action);seen=[]
+                async def first(request,target):
+                    seen.append(target.provider);set_config('ANGE_ASSISTANT_ALLOW_PAID','false')
+                    raise error
+                next_submission=AsyncMock()
+                runtime=self.image_runtime(providers={'siliconflow':SimpleNamespace(generate=first),
+                    'modelscope':SimpleNamespace(submit=next_submission)})
+                self.assertEqual(runtime.handle(self.message(job['id']))['status'],'failed')
+                failed=get_job(job['id']);self.assertEqual(seen,['siliconflow'])
+                self.assertEqual(failed['error_category'], category)
+                if category=='ambiguous_submit':
+                    self.assertEqual(failed['error_code'],'image_submit_ambiguous')
+                self.assertFalse(failed['retryable'])
+                next_submission.assert_not_awaited()
+                self.control_error('submission_unresolved',self.regen,action,failed)
+                self.assertFalse(self.service.job_control(action['id'],access=self.alice)['regenerate']['enabled'])
+
 
 
 class JobRegenerationHttpTest(RegenerationFixture,unittest.TestCase):

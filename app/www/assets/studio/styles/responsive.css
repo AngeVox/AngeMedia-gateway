@@ -1,203 +1,96 @@
-/* Viewport and reduced-motion adjustments only. */
+/* Shared breakpoint rules. Frame navigation breakpoints live in shell.css. */
+@media (max-width: 1280px) {
+  .dashboard-grid, .dashboard-grid-bottom { grid-template-columns: minmax(0,1fr); }
+}
 @media (max-width: 1240px) {
-  .top-action-label,
-  .top-wip-badge {
-    display: none;
-  }
-
-  .top-action {
-    padding: 0 8px;
-  }
-
-  .dashboard-grid,
-  .dashboard-grid-bottom,
-  .generate-grid,
-  .provider-layout,
-  .api-layout {
-    grid-template-columns: 1fr;
-  }
-
-  .job-row {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .key-card .meta-grid {
-    grid-template-columns: max-content minmax(0, 1fr);
-  }
-
-  .recent-strip {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+  .provider-layout, .api-layout { grid-template-columns: minmax(0,1fr); }
+  .job-row { grid-template-columns: minmax(0,1fr); }
+  .key-card .meta-grid { grid-template-columns: max-content minmax(0,1fr); }
+}
+@media (min-width: 1101px) {
+  .generate-grid > .preview-panel { position: sticky; top: 70px; border-inline-start: 1px solid var(--line); }
+  html[data-layout="classic"] .generate-grid > .preview-panel { top: 80px; border-inline-start: var(--panel-frame); }
+}
+@media (max-width: 1100px) {
+  .generate-grid { grid-template-columns: minmax(0,1fr); }
 }
 @media (max-width: 860px) {
-  .topbar-inner,
-  #sidebar,
-  #content {
-    width: min(100vw - 24px, var(--max));
-  }
+  .page-header, .panel-header { flex-direction: column; align-items: start; }
+  .page-actions .btn, .panel-actions .btn { min-height: 40px; }
+  .form-grid { grid-template-columns: minmax(0,1fr); }
+  .form-grid .span-2 { grid-column: auto; }
 
-  .topbar-inner {
-    min-height: 78px;
-    padding: 12px 0;
-    flex-wrap: wrap;
+  .generate-grid .creator-panel .panel-body { padding: 14px; }
+  .generate-grid .creator-panel textarea.control[name="prompt"] { min-height: 126px; }
+  .generate-grid .creator-panel .creator-actions {
+    display: grid; grid-template-columns: repeat(auto-fit,minmax(110px,1fr)); gap: 8px;
   }
+  .generate-grid .creator-panel .creator-actions > .btn {
+    min-height: 42px; white-space: normal; padding-inline: 10px;
+  }
+  .generate-grid .creator-panel .creator-actions > .btn-primary,
+  .video-generate-grid .creator-panel .creator-actions > .btn { grid-column: 1 / -1; margin-inline-start: 0; }
+  #content .generate-grid .result-frame > .state:not(.state-error):not(.state-loading) { min-height: 200px; }
+  .generate-grid .preview-box { height: clamp(220px,68vw,360px); }
 
-  .top-actions {
-    width: 100%;
-    justify-content: flex-start;
-    overflow-x: auto;
-    overflow-y: hidden;
-    padding-bottom: 2px;
+  .metric-grid, .metric-grid.list-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .metric-card { padding: 8px 10px; }
+  .metric-value { font-size: 19px; }
+  .list-metrics .metric-meta { font-size: 12px; }
+  .jobs-filter-grid { grid-template-columns: minmax(0,1fr); }
+  .asset-filters { width: 100%; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .asset-filters .control { width: 100%; min-width: 0; }
+  .asset-grid { gap: 14px; padding: 12px 14px; }
+  .dashboard-work { padding-inline: 14px; }
+  .dashboard-work > .panel > .panel-header { flex-direction: row; flex-wrap: wrap; }
+  .dashboard-grid .side-stack .panel-header { flex-direction: row; }
+  .dashboard-asset-list { grid-template-columns: repeat(auto-fit,minmax(min(100%,130px),1fr)); gap: 14px; }
+  .recent-strip > .recent-job-card {
+    grid-template-columns: minmax(0,1fr) auto; grid-template-rows: auto auto auto; column-gap: 10px;
   }
-
-  .title-block h1 {
-    font-size: 22px;
-  }
-
-  #content {
-    padding: 14px;
-  }
-
-  .page-header,
-  .panel-header {
-    flex-direction: column;
-  }
-
-  .form-grid,
-  .metric-grid,
-  .recent-strip {
-    grid-template-columns: 1fr;
-  }
-
-  .recent-job-card {
-    grid-template-rows: auto;
-  }
-
-  .form-grid .span-2 {
-    grid-column: auto;
-  }
-
-  /* 只压缩任务和作品列表的辅助统计，保留数值及统计范围。 */
-  .metric-grid.list-metrics {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-  }
-  .list-metrics .metric-card {
-    min-height: 0;
-    padding: 9px 10px;
-    gap: 3px;
-  }
-  .list-metrics .metric-icon,
-  .list-metrics .metric-dot {
-    display: none;
-  }
-  .list-metrics .metric-value {
-    font-size: 20px;
-  }
-  .list-metrics .metric-meta {
-    font-size: 10px;
-  }
-  .jobs-filter-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .asset-filters {
-    width: 100%;
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .asset-filters .control {
-    min-width: 0;
-  }
-
-  .disk-card {
-    grid-template-columns: 1fr;
-    justify-items: center;
-    text-align: center;
-  }
-
-  .error-row,
-  .provider-row {
-    grid-template-columns: 1fr;
-  }
-
-  .asset-filters .control {
-    width: 100%;
-  }
+  .recent-job-card .job-card-header > .badge { grid-column: 2; grid-row: 1; justify-self: end; }
+  .recent-job-card > .meta-grid { grid-column: 1; grid-row: 3; }
+  .recent-job-card > .btn { grid-column: 2; grid-row: 3; justify-self: end; min-height: 40px; }
+  .dashboard-record-tools > summary, .asset-inspector > summary { min-height: 40px; }
+  .error-row, .provider-row { grid-template-columns: minmax(0,1fr); }
+}
+@media (max-width: 640px) {
+  :root { --inset: 14px; }
+  .diagnostics-grid, .detail-grid, .system-grid { grid-template-columns: minmax(0,1fr); }
+  .dashboard-asset-list { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .dashboard-asset-list > .state { grid-column: 1 / -1; }
+  .dashboard-overview { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .dashboard-overview > .metric-card:last-child { grid-column: 1 / -1; }
+  .dashboard-grid .queue-cell { padding: 10px 14px; }
+  .dashboard-work .panel-actions { justify-content: flex-start; }
+  .dashboard-record-actions { inset-inline-end: auto; inset-inline-start: 0; }
+  .dashboard-asset-row .action-row .btn, .asset-card .asset-card-actions .btn { min-height: 40px; }
+  .asset-grid { grid-template-columns: minmax(0, 1fr) !important; }
 }
 @media (max-width: 560px) {
-  .brand-line,
-  .title-block {
-    display: none;
-  }
-
-  .brand {
-    width: 100%;
-  }
-
-  .sidebar-nav {
-    height: 52px;
-    padding: 0 8px;
-  }
-
-  .nav-item {
-    height: 48px;
-    padding: 0 12px;
-  }
-
-  .kv-grid,
-  .queue-box {
-    grid-template-columns: 1fr;
-  }
-
-  .queue-cell {
-    border-right: 0;
-  }
-
-  .queue-cell:nth-last-child(-n+2) {
-    border-bottom: 1px solid var(--line);
-  }
-
-  .queue-cell:last-child {
-    border-bottom: 0;
-  }
-
+  .kv-grid { grid-template-columns: minmax(0,1fr); }
   .asset-grid {
     grid-template-columns: minmax(0, 1fr) !important;
     padding: 12px;
-  }
-
-  .asset-card {
-    min-height: 0;
   }
 }
 @media (max-width: 400px) {
   .asset-grid {
     grid-template-columns: minmax(0, 1fr) !important;
-    gap: 12px;
-    padding: 10px;
+    gap: 12px; padding: 10px;
   }
-
-  .asset-card {
-    padding: 10px;
-  }
-
   .asset-card .action-row {
+    display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 6px;
   }
-
   .asset-card .btn-sm {
-    min-width: 0;
-    padding-inline: 5px;
-    font-size: 11px;
+    min-width: 0; padding-inline: 5px; font-size: 12px; white-space: normal;
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    scroll-behavior: auto !important;
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important; animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important; scroll-behavior: auto !important;
   }
 }

@@ -5,11 +5,15 @@ from contextlib import asynccontextmanager, closing
 from email import policy
 from email.parser import BytesParser
 import json
+from io import BytesIO
+import struct
+import zlib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import httpx
+from PIL import Image
 from pydantic import ValidationError
 
 from assistant_action_worker_support import ActionWorkerFixture
@@ -17,6 +21,7 @@ import angemedia_gateway.config as C
 from angemedia_gateway.assistant_action_contract import ActionError
 from angemedia_gateway.db.connection import db_connect
 from angemedia_gateway.media_execution_scope import current_execution_scope
+from angemedia_gateway.image_mask import ImageMaskError
 from angemedia_gateway.providers.base import RouteTarget
 from angemedia_gateway.providers.catalog.loader import load_provider_catalog
 from angemedia_gateway.providers.catalog.validation import CatalogOperationValidationError, validate_image_operation_request, validate_operation_refs
@@ -144,6 +149,43 @@ class OpenAIImageEditContractTest(ActionWorkerFixture, unittest.TestCase):
                 with self.subTest(request=request.model_dump()),self.assertRaises((BackendUnavailable,ValueError)):
                     asyncio.run(OpenAICompatibleImageProvider().generate(request,self.target()))
         self.assertEqual(calls,[])
+
+    def test_native_mask_validates_first_source_and_bytes_before_admission_or_http(self):
+        def fixture(name, mode, size, fmt="PNG"):
+            content = BytesIO()
+            Image.new(mode, size).save(content, format=fmt)
+            (self.uploads / name).write_bytes(content.getvalue())
+            return "/uploads/" + name
+
+        original = fixture("original.png", "RGB", (4, 3))
+        second = fixture("second.png", "RGB", (2, 2))
+        valid_mask = fixture("valid-mask.png", "RGBA", (4, 3))
+        wrong_size = fixture("wrong-size.png", "RGBA", (2, 2))
+        rgb_mask = fixture("rgb-mask.png", "RGB", (4, 3))
+        jpg_mask = fixture("mask.jpg", "RGB", (4, 3), "JPEG")
+        # Change only the IHDR and its CRC to test the budget before decompression.
+        oversized = bytearray((self.uploads / "valid-mask.png").read_bytes())
+        oversized[16:24] = struct.pack(">II", 4097, 4096)
+        oversized[29:33] = struct.pack(">I", zlib.crc32(oversized[12:29]))
+        (self.uploads / "oversized-mask.png").write_bytes(oversized)
+        first, responses = self.transport()
+        for model in ("openai-image-2", "openai-image", "openai-flare", "openai-26-sunburst", "openai-26-flare"):
+            for mask, expected in (
+                (wrong_size, "size_mismatch"), (rgb_mask, "alpha_required"),
+                (jpg_mask, "mask_unreadable"), ("/uploads/oversized-mask.png", "size_limit"),
+            ):
+                with self.subTest(model=model, mask=mask):
+                    request = self.request(model=model, reference_images=[original, second], mask=mask)
+                    with self.assertRaises(ImageMaskError) as caught:
+                        ImageJobAdmissionService().prepare(request)
+                    self.assertEqual(caught.exception.code, f"image_mask_{expected}")
+                    with patch("angemedia_gateway.providers.image.openai_compatible.provider_client", new=first):
+                        with self.assertRaises(BackendUnavailable):
+                            asyncio.run(OpenAICompatibleImageProvider().generate(request, self.target(model)))
+            # A mask for the first image is allowed even if a later reference uses a different size.
+            ImageJobAdmissionService().prepare(self.request(model=model, reference_images=[original, second], mask=valid_mask))
+        self.assertEqual(responses, [])
+        self.assertEqual(self.counts(), (0, 0, 0))
 
     def test_durable_image_jobs_do_not_persist_inline_binary_or_external_urls(self):
         for reference in ('data:image/png;base64,'+base64.b64encode(PNG).decode(),'https://cdn.example.test/ref.png'):

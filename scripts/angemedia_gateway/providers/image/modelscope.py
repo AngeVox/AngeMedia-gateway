@@ -14,7 +14,7 @@ from ...reference_images import collect_image_reference_values
 from ...schemas import ImageRequest
 from ...security import validate_provider_external_id
 from ..base import RouteTarget
-from ..catalog.loader import load_provider_catalog
+from ..catalog.snapshot import get_catalog
 from ..catalog.validation import CatalogOperationValidationError, image_operation_for_request, validate_image_operation_request
 from ..errors import BackendUnavailable, ProviderError, ProviderProtocolError, ProviderTaskFailed, ProviderValidationError, RateLimited
 from ..http import provider_client, request_with_provider_errors, safe_json_response
@@ -140,7 +140,8 @@ class ModelScopeProvider:
                 json=payload,
             )
         except ProviderError as exc:
-            if exc.status_code not in {400, 401, 403, 422, 429}:
+            from .submission import is_definitely_not_submitted
+            if exc.status_code not in {400, 401, 403, 422, 429} and not is_definitely_not_submitted(exc):
                 exc.request_committed = True
                 exc.retryable = False
                 exc.error_category = 'ambiguous_submit'
@@ -207,7 +208,7 @@ class ModelScopeProvider:
 
 def build_modelscope_image_payload(req: ImageRequest, target: RouteTarget) -> dict[str, Any]:
     """目录声明与真实请求共用字段映射；未知型号只发送显式公共参数。"""
-    catalog = load_provider_catalog()
+    catalog = get_catalog()
     if target.provider != 'modelscope':
         raise CatalogOperationValidationError('ModelScope received an incompatible provider target')
     validate_image_operation_request(req, [target], catalog=catalog)

@@ -94,7 +94,13 @@ class GenerateImageOperationHelperTest(unittest.TestCase):
             assert.equal(modelScopeDirectoryMessage(observation, true, 1000), 'generateImage.modelScopeRefreshNeeded');
             setLanguage('zh-CN');
             assert.match(t(modelScopeDirectoryMessage(observation,true,999)), /部分型号需以实际调用为准/);
+            const denied = {status:'failed', errorCode:'provider_connection_evidence_unavailable'};
+            const failedMessage = modelScopeDirectoryMessage(denied, true);
+            assert.match(t(failedMessage), /私有数据目录/);
+            assert.deepEqual(filterAccountImageModels(models, denied), models);
+            assert.equal(modelScopeDirectoryMessage({status:'failed',errorCode:'unknown_provider_text'}, true), 'generateImage.modelScopeRefreshFailed');
             setLanguage('en-US');
+            assert.match(t(failedMessage), /private data folder/);
             assert.match(t('generateImage.modelScopeRefresh'), /Refresh ModelScope catalog/);
             console.log(JSON.stringify({passed:true}));
         """)
@@ -134,8 +140,8 @@ class GenerateImageOperationHelperTest(unittest.TestCase):
             assert.deepEqual(operationRefs(kolors), []);
             assert.equal(supportsImageReference(kolors), true);
             assert.deepEqual(imageReferenceSpecs(kolors), [{
-              roles: ['input_image'],
-              provider_field: 'image',
+              roles: ['input_image', 'image', 'reference_images'],
+              provider_field: 'images',
               max_count: 1,
               max_total: 1,
               formats: ['url', 'data_url'],
@@ -581,7 +587,7 @@ class GenerateImageOperationHelperTest(unittest.TestCase):
               modelInputValue: 'Tongyi-MAI/Z-Image-Turbo',
             });
             assert.equal(Object.hasOwn(staleModelInputPayload, 'provider_model'), false);
-            assert.equal(staleModelInputPayload.model, 'kolors');
+            assert.equal(staleModelInputPayload.model, 'siliconflow::Kwai-Kolors/Kolors');
 
             const qwenPayload = build({ catalogProviderId: 'modelscope', model: qwen, providerValue: 'catalog:modelscope' });
             for (const name of ['negative_prompt', 'seed', 'steps', 'guidance', 'image']) {
@@ -657,7 +663,7 @@ class GenerateImageOperationHelperTest(unittest.TestCase):
               currentCatalogModel: () => qwenEdit,
               currentCustomProvider: () => null,
             }).payload;
-            assert.equal(result.model, 'qwen-edit');
+            assert.equal(result.model, 'modelscope::Qwen/Qwen-Image-Edit-2511');
             assert.equal(result.operation, 'edit');
             assert.deepEqual(result.reference_images, ['/uploads/a.png', '/generated/b.png']);
             assert.equal(Object.hasOwn(result, 'size'), false);
@@ -826,8 +832,8 @@ class GenerateImageOperationHelperTest(unittest.TestCase):
             assert.equal(guidance.tagName, 'INPUT');
             assert.equal(guidance.type, 'number');
             assert.equal(negative.tagName, 'TEXTAREA');
-            assert.equal(image.tagName, 'INPUT');
-            assert.equal(image.type, 'url');
+            assert.equal(image, null);
+            assert.ok(walk(target, (node) => node.type === 'file'));
             assert.ok(randomButton, 'seed random button should render');
             randomButton.listeners.click();
             assert.ok(Number(seed.value) >= 0);
@@ -862,7 +868,7 @@ class GenerateImageOperationHelperTest(unittest.TestCase):
             "seedream": self.models["seedream-3"],
         })["ok"])
 
-    def test_reference_asset_picker_prefers_asset_path_and_clears_for_unsupported_models(self) -> None:
+    def test_queued_image_controls_offer_only_uploads_and_library_and_clear_for_unsupported_models(self) -> None:
         script = textwrap.dedent(
             """
             import assert from 'node:assert/strict';
@@ -936,8 +942,8 @@ class GenerateImageOperationHelperTest(unittest.TestCase):
             ));
             assert.equal(assetSelect.tagName, 'SELECT');
             assert.equal(assetSelect.children.length, 3);
-            assert.equal(urlInput.tagName, 'INPUT');
-            assert.equal(urlInput.type, 'url');
+            assert.equal(urlInput, null);
+            assert.equal(walk(target, node => node.type === 'url'), null);
             assert.ok(uploadField.className.includes('span-2'));
 
             const references = walk(target, (node) => node.dataset?.creationReferences === 'true');
@@ -953,27 +959,31 @@ class GenerateImageOperationHelperTest(unittest.TestCase):
             assert.equal(controls.values().seed, '42');
 
             assetSelect.value = '/generated/ref-a.png';
-            urlInput.value = 'https://example.com/fallback.png';
             assert.deepEqual(controls.values().image, '/generated/ref-a.png');
+            assert.deepEqual(controls.referenceContext(), {operation:'image_to_image', roles:{image:1}});
+            assert.equal(controls.hasReferences(),true);
             references.open = true;
             references.open = false;
             assert.deepEqual(controls.values().image, '/generated/ref-a.png');
 
             assetSelect.value = '';
-            assert.deepEqual(controls.values().image, 'https://example.com/fallback.png');
+            assert.equal(controls.values().image, undefined);
+            assert.deepEqual(controls.referenceContext(), {operation:'text_to_image',roles:{}});
+            assert.equal(controls.hasReferences(),false);
 
             controls.sync(agnes21);
-            const agnesAssetSelect = walk(target, (node) => node.dataset?.operationRefAsset === 'image');
-            const agnesUrlInput = walk(target, (node) => node.dataset?.operationRef === 'image');
+            const agnesAssetSelect = walk(target, (node) => node.dataset?.operationRefAssets === 'reference_images');
+            const agnesUrlInput = walk(target, (node) => node.dataset?.operationRefUrls === 'reference_images');
             const agnesUpload = walk(target, (node) => node.className === 'ref-upload-control');
             assert.equal(agnesAssetSelect.tagName, 'SELECT');
+            assert.ok(agnesAssetSelect.multiple);
             assert.notEqual(agnesUpload, null);
-            assert.equal(agnesUrlInput.type, 'url');
-            agnesAssetSelect.value = '/uploads/ref-b.png';
-            assert.equal(controls.values().image, '/uploads/ref-b.png');
-            agnesAssetSelect.value = '';
-            agnesUrlInput.value = 'https://example.com/agnes.png';
-            assert.equal(controls.values().image, 'https://example.com/agnes.png');
+            assert.equal(agnesUrlInput, null);
+            agnesAssetSelect.selectedOptions = [{value:'/uploads/ref-b.png'}, {value:'/generated/ref-a.png'}];
+            assert.deepEqual(controls.values().reference_images, ['/uploads/ref-b.png', '/generated/ref-a.png']);
+            assert.deepEqual(controls.referenceContext(), {operation:'image_to_image',roles:{reference_images:2}});
+            agnesAssetSelect.selectedOptions = [];
+            assert.equal(controls.values().reference_images, undefined);
 
             controls.sync(qwen);
             assert.equal(target.hidden, false);
@@ -985,6 +995,7 @@ class GenerateImageOperationHelperTest(unittest.TestCase):
             const editReferences = walk(target, (node) => node.dataset?.creationReferences === 'true');
             assert.equal(String(editReferences.open), 'true');
             assert.equal(controls.values().operation, 'edit');
+            assert.deepEqual(controls.referenceContext(), {operation:'image_edit',roles:{}});
 
             const requiredSeedModel = structuredClone(kolors);
             requiredSeedModel.operations.text_to_image.params.seed.required = true;
@@ -1079,16 +1090,20 @@ class GenerateImageOperationHelperTest(unittest.TestCase):
             input.files = [{ name: 'huge.png', type: 'image/png', size: 21 * 1024 * 1024 }];
             input.listeners.change();
             assert.equal(upload.hasPendingFile(), false);
-            assert.equal(preview.hidden, true);
+            assert.equal(preview.hidden, false); // Invalid selection can be removed explicitly.
+            assert.equal(walk(preview, node => node.tagName === "IMG"), null);
             assert.ok(status.textContent);
+            await assert.rejects(upload.prepare());
 
             input.files = [valid];
             input.listeners.change();
             input.files = [{ name: 'notes.txt', type: 'text/plain', size: 100 }];
             input.listeners.change();
             assert.equal(upload.hasPendingFile(), false);
-            assert.equal(preview.hidden, true);
+            assert.equal(preview.hidden, false); // Invalid selection can be removed explicitly.
+            assert.equal(walk(preview, node => node.tagName === "IMG"), null);
             assert.ok(status.textContent);
+            await assert.rejects(upload.prepare());
             console.log(JSON.stringify({ ok: true }));
             """
         )
@@ -1202,7 +1217,7 @@ class GenerateImageOperationHelperTest(unittest.TestCase):
         self.assertNotIn("if (!publicUrlOnly)", source)
         self.assertIn("generateImage.relayLocalReferenceHelp", source)
         self.assertIn("generateImage.relayAssetReferenceHelp", source)
-        self.assertIn("operation_reference_urls_", source)
+        self.assertNotIn("operation_reference_urls_", source)
         self.assertIn("field, input, select, textarea", source)
         self.assertNotIn("model.id", source)
         self.assertNotIn("kolors", source.lower())

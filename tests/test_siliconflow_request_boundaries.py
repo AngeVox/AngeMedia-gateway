@@ -87,17 +87,19 @@ class SiliconFlowRequestBoundaryTest(ActionWorkerFixture, unittest.TestCase):
                 params['steps'] = replace(params['steps'], default=23); params['guidance'] = replace(params['guidance'], default=6.0)
                 model = replace(model, operations={**model.operations, 'text_to_image': replace(operation, params=params)})
             models.append(model)
-        with patch('angemedia_gateway.providers.image.siliconflow.load_provider_catalog', return_value=replace(catalog, models=tuple(models))), patch('angemedia_gateway.config.KOLORS_SIZES', {'1024x1024'}):
+        with patch('angemedia_gateway.providers.image.siliconflow.get_catalog', return_value=replace(catalog, models=tuple(models))), patch('angemedia_gateway.config.KOLORS_SIZES', {'1024x1024'}):
             payload = build_siliconflow_image_payload(ImageRequest(prompt='小屋', model='kolors', size='960x1280'), RouteTarget('siliconflow', 'Kwai-Kolors/Kolors'))
         self.assertEqual((payload['image_size'], payload['num_inference_steps'], payload['guidance_scale']), ('960x1280', 23, 6.0))
 
     def test_kolors_input_alias_uses_original_reference_delivery(self):
         import base64
         inline = 'data:image/png;base64,' + base64.b64encode(PNG).decode()
-        for field in ('image', 'input_image'):
+        for field in ('image', 'input_image', 'reference_images', 'images'):
             with self.subTest(field=field):
-                payload = build_siliconflow_image_payload(ImageRequest(prompt='小屋', model='kolors', **{field: inline}), RouteTarget('siliconflow', 'Kwai-Kolors/Kolors'))
-                self.assertEqual(payload['image'], inline); self.assertNotIn('batch_size', payload)
+                payload = build_siliconflow_image_payload(ImageRequest(prompt='小屋', model='kolors', **{field: [inline] if field in {'reference_images', 'images'} else inline}), RouteTarget('siliconflow', 'Kwai-Kolors/Kolors'))
+                self.assertEqual(payload['images'], [{'url': inline}])
+                for forbidden in ('batch_size', 'image', 'image2', 'image3'):
+                    self.assertNotIn(forbidden, payload)
 
     def test_unknown_model_sends_minimum_json_without_invented_defaults_or_size_coercion(self):
         provider, _, calls = self.clients()
@@ -139,11 +141,12 @@ class SiliconFlowRequestBoundaryTest(ActionWorkerFixture, unittest.TestCase):
 
     def test_policy_is_public_evidence_with_review_expiry_and_no_account_guarantee(self):
         policy = load_provider_catalog().providers_by_id['siliconflow'].policy
-        current = policy_api_response(policy, as_of=date(2026, 10, 30)); expired = policy_api_response(policy, as_of=date(2026, 11, 6))
+        current = policy_api_response(policy, as_of=date.fromisoformat(policy.reviewed_at))
+        expired = policy_api_response(policy, as_of=date.fromisoformat(policy.review_after))
         self.assertEqual(current['review_status'], 'current'); self.assertEqual(expired['review_status'], 'review_due')
         self.assertEqual(current['billing'], 'unknown'); self.assertFalse(current['account_access_verified']); self.assertFalse(current['generation_verified'])
         self.assertIn('real_name_verified', current['account_requirements'])
-        self.assertIn('batch_size', current['notes'])
+        self.assertIn('batch_size', current['notes']); self.assertIn('images', current['notes'])
 
     def test_other_provider_raw_routes_keep_their_existing_validation_contract(self):
         req = ImageRequest(prompt='小屋', model='agnes_image::ExampleOrg/Unknown', image='https://example.test/ref.png', guidance=4)

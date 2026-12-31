@@ -100,7 +100,7 @@ class ProviderEvidenceLifecycleTest(unittest.TestCase):
             self.assertIn("project_model_visibility", self.current("modelscope"))
             catalog = load_provider_catalog()
             changed = replace(catalog, models=tuple(model for model in catalog.models if model.id != "qwen"))
-            with patch("angemedia_gateway.services.provider_connection_test.load_provider_catalog", return_value=changed):
+            with patch("angemedia_gateway.services.provider_connection_test.get_catalog", return_value=changed):
                 stale = self.current("modelscope")
             self.assertEqual(stale["evidence_state"], "configuration_changed")
             self.assertNotIn("project_model_visibility", stale)

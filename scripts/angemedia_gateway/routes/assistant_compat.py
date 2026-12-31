@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
+from .catalog_context import prefetch_catalog
 from .. import config as C
 from ..assistant_sanitizer import present_assistant_message
 from ..repositories.assistant_sessions import (
@@ -17,6 +18,7 @@ from ..repositories.assistant_sessions import (
     list_assistant_sessions,
 )
 from ..runtime import require_admin_auth, require_auth
+from ..model_routes import InvalidModelSelector
 from ..schemas import AssistantRequest, EnhanceRequest
 from ..services.assistant_business_policy import business_readiness
 from ..services.assistant_chat_adapter import ChatRequest, admit_chat, stream_chat, wait_chat
@@ -47,6 +49,7 @@ async def assistant_prompt_copilot(
 ) -> dict[str, Any]:
     if session.get("auth_type") != "session":
         raise HTTPException(status_code=403, detail="gateway API keys cannot access Prompt Copilot")
+    await asyncio.to_thread(prefetch_catalog)
     try:
         return await build_prompt_copilot(req)
     except ValueError:
@@ -62,9 +65,12 @@ async def assistant_prompt_copilot(
         ) from None
 
 
-@router.post("/v1/assistant/plan", dependencies=[Depends(require_auth)])
+@router.post("/v1/assistant/plan", dependencies=[Depends(require_auth), Depends(prefetch_catalog)])
 async def assistant_plan(req: AssistantRequest) -> dict[str, Any]:
-    return await build_assistant_recommendation(req)
+    try:
+        return await build_assistant_recommendation(req)
+    except InvalidModelSelector as exc:
+        raise HTTPException(status_code=400, detail={"code": "invalid_model_selector", "message": str(exc)}) from None
 
 
 @router.get("/v1/admin/assistant/sessions")
@@ -123,6 +129,7 @@ async def _chat_admission(request, access, payload):
         raise HTTPException(status_code=400, detail=_ASSISTANT_INVALID_REQUEST_DETAIL) from None
     if await asyncio.to_thread(business_readiness, C.DB_FILE) != 'running':
         # 只为旧客户端保留显式本地帮助；配置变化也绝不掉回旧模型循环。
+        await asyncio.to_thread(prefetch_catalog)
         try:
             return await build_assistant_chat_reply(payload), None
         except ValueError:

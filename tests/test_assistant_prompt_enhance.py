@@ -74,11 +74,12 @@ class PromptEnhanceApiTest(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
-        self.assertEqual(body["mode"], "expand")
+        self.assertEqual(body["mode"], "translate")
         self.assertTrue(body["changed"])
-        self.assertIn("cat", body["model_prompt_en"].lower())
-        self.assertIn("composition", body["model_prompt_en"].lower())
-        self.assertIn("light", body["model_prompt_en"].lower())
+        # Complete simple classifier phrase: preserve one cat, don't invent a
+        # composition/lighting treatment in the offline fallback.
+        self.assertEqual(body["model_prompt_en"], "a cat")
+        self.assertIsNone(body["negative_prompt"])
         self.assertIn("user_display_prompt_zh", body)
         self.assertIn("model_prompt_en", body)
 
@@ -93,15 +94,14 @@ class PromptEnhanceApiTest(unittest.TestCase):
         response = self.client.post("/v1/prompt/enhance", json={"prompt": prompt, "media_type": "image"})
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
-        self.assertEqual(body["mode"], "polish")
-        model_prompt = body["model_prompt_en"].lower()
-        self.assertIn("orange cat", model_prompt)
-        self.assertIn("windowsill", model_prompt)
-        self.assertIn("warm afternoon", model_prompt)
-        self.assertNotIn("cyberpunk", model_prompt)
-        self.assertNotIn("future city", model_prompt)
+        # Partial glossary recognition cannot establish “beside”, “through”
+        # or the action. Preserve the complete original, not just known nouns.
+        self.assertEqual(body["mode"], "no_change")
+        self.assertEqual(body["model_prompt_en"], prompt)
+        self.assertFalse(body["changed"])
+        self.assertTrue(body["warnings"])
 
-    def test_chinese_video_prompt_uses_motion_and_camera_language(self) -> None:
+    def test_chinese_video_prompt_preserves_action_in_local_draft(self) -> None:
         self.login_admin()
         response = self.client.post(
             "/v1/prompt/enhance",
@@ -109,13 +109,10 @@ class PromptEnhanceApiTest(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
-        self.assertIn(body["mode"], {"expand", "polish"})
-        model_prompt = body["model_prompt_en"].lower()
-        self.assertIn("cat", model_prompt)
-        self.assertIn("sofa", model_prompt)
-        self.assertIn("windowsill", model_prompt)
-        self.assertIn("motion", model_prompt)
-        self.assertIn("camera", model_prompt)
+        self.assertEqual(body["mode"], "no_change")
+        self.assertEqual(body["model_prompt_en"], "一只猫从沙发跳到窗台")
+        self.assertIsNone(body["negative_prompt"])
+        self.assertTrue(body["warnings"])
 
     def test_english_prompt_is_not_forced_to_chinese_for_display_language_en(self) -> None:
         self.login_admin()
@@ -129,12 +126,22 @@ class PromptEnhanceApiTest(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
-        self.assertEqual(body["mode"], "polish")
+        prompt = "a cute cat sitting by the window, warm afternoon light"
+        self.assertEqual(body["mode"], "no_change")
         self.assertEqual(body["input_summary"]["display_language"], "en")
-        self.assertIn("cute cat", body["model_prompt_en"].lower())
-        self.assertIn("warm afternoon light", body["model_prompt_en"].lower())
-        self.assertIn("cute cat", body["user_display_prompt"].lower())
-        self.assertNotIn("一只", body["user_display_prompt"])
+        self.assertEqual(body["model_prompt_en"], prompt)
+        self.assertEqual(body["user_display_prompt"], prompt)
+        self.assertFalse(body["changed"])
+
+    def test_unknown_chinese_and_negative_briefs_are_not_replaced_with_a_generic_subject(self):
+        headers = self.gateway_headers()
+        for brief in ("竹匾上摊开桑葚，不要文字。", "不要猫，保留折页右下的图章。"):
+            with self.subTest(brief=brief):
+                r = self.client.post("/v1/prompt/enhance", headers=headers,
+                                     json={"prompt": brief, "media_type": "image", "language": "zh"})
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()["model_prompt_en"], brief)
+                self.assertTrue(r.json()["warnings"])
 
     def test_response_sanitizes_sensitive_legacy_or_polluted_prompt(self) -> None:
         self.login_admin()

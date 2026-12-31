@@ -107,6 +107,32 @@ assert.equal(key.value,'');assert.equal(control(view,'Save Settings').disabled,t
 view.dispose();refreshed();await pending;
 """)
 
+    def test_generation_permissions_are_loaded_not_inferred_and_only_changed_values_are_sent(self):
+        self.run_case(r"""
+let paid=false, agnes=true, refuse=false, sent=[];
+const state=()=>({...config,assistant:{...config.assistant,allow_paid:paid,allow_agnes:agnes}});
+globalThis.fetch=async (_url,opts)=>{
+ if(opts.method==='GET')return response(state());
+ const settings=JSON.parse(opts.body).settings;sent.push(settings);
+ if(refuse)return new Response('{}',{status:422});
+ if('ANGE_ASSISTANT_ALLOW_PAID' in settings)paid=settings.ANGE_ASSISTANT_ALLOW_PAID==='true';
+ if('ANGE_ASSISTANT_ALLOW_AGNES' in settings)agnes=settings.ANGE_ASSISTANT_ALLOW_AGNES==='true';
+ return response(state());
+};
+const view=createAssistantSettings();await flush();
+const inputs=view.node.querySelectorAll('input');
+const permission=inputs.find(n=>n.name==='allow_paid'),channel=inputs.find(n=>n.name==='allow_agnes');
+const save=()=>control(view,'Save Settings').listeners.click();
+assert.equal(permission.checked,false);assert.equal(channel.checked,true);await save();
+assert.ok(!('ANGE_ASSISTANT_ALLOW_PAID' in sent[0])&&!('ANGE_ASSISTANT_ALLOW_AGNES' in sent[0]));
+permission.checked=true;refuse=true;await save();
+assert.equal(paid,false);assert.equal(permission.checked,false);assert.equal(channel.checked,true);
+refuse=false;permission.checked=true;await save();assert.equal(paid,true);assert.equal(permission.checked,true);
+assert.ok(!('ANGE_ASSISTANT_ALLOW_AGNES' in sent.at(-1)));await save();
+assert.ok(!('ANGE_ASSISTANT_ALLOW_PAID' in sent.at(-1)));
+view.dispose();
+""")
+
     def test_shared_focus_boundary_wraps_visible_controls_and_ignores_other_keys(self):
         self.run_case(r"""
 const {containModalFocus}=await import('./studio/components/modal.js');

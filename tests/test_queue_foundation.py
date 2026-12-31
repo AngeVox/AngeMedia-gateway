@@ -258,6 +258,7 @@ class JobAdmissionTest(_QueueFoundationTestBase):
 
 class StrictJobLifecycleTest(_QueueFoundationTestBase):
     def test_valid_transition_increments_version_and_appends_event(self) -> None:
+        from angemedia_gateway.repositories.job_events import list_job_events
         from angemedia_gateway.services.job_admission import JobAdmissionService
         from angemedia_gateway.services.job_lifecycle import JobLifecycle
 
@@ -270,14 +271,38 @@ class StrictJobLifecycleTest(_QueueFoundationTestBase):
         )
         self.assertEqual(updated["status"], "running")
         self.assertEqual(updated["version"], 1)
-        with self._conn() as conn:
-            event_types = [
-                row[0] for row in conn.execute(
-                    "SELECT event_type FROM job_events WHERE job_id=? ORDER BY created_at,id",
-                    (admitted.job["id"],),
-                ).fetchall()
-            ]
+        event_types = [item["event_type"] for item in list_job_events(admitted.job["id"])]
         self.assertEqual(event_types, ["admitted", "status_changed"])
+
+    def test_same_timestamp_events_keep_append_order(self) -> None:
+        from unittest.mock import patch
+        from uuid import UUID
+        from angemedia_gateway.repositories import job_events
+        from angemedia_gateway.services.job_admission import JobAdmissionService
+        from angemedia_gateway.services.job_lifecycle import JobLifecycle
+
+        # Force two legitimate event IDs to sort in reverse append order,
+        # even though they share an exact wall-clock timestamp.
+        with patch.object(job_events, "now_iso", return_value="2026-01-01T00:00:00+00:00"), patch.object(
+            job_events, "uuid4", side_effect=[
+                UUID("ffffffff-ffff-4fff-bfff-ffffffffffff"),
+                UUID("00000000-0000-4000-8000-000000000000"),
+            ]
+        ):
+            admitted = JobAdmissionService().admit(
+                kind="video", stage="video_submit", request_hash="e" * 64,
+                request_hash_version=1, payload={"prompt": "video"},
+            )
+            job_id = admitted.job["id"]
+            JobLifecycle().transition(
+                job_id, expected_version=0, status="running", stage="video_submit"
+            )
+
+        self.assertEqual(
+            [item["event_type"] for item in job_events.list_job_events(job_id)],
+            ["admitted", "status_changed"],
+        )
+        self.assertEqual(job_events.list_job_events(job_id, limit=1)[0]["event_type"], "admitted")
 
     def test_terminal_to_running_is_rejected(self) -> None:
         from angemedia_gateway.repositories.jobs import create_job

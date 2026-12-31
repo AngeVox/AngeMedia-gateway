@@ -9,7 +9,7 @@ from ...reference_images import collect_image_reference_values
 from ...schemas import ImageRequest
 from ..base import RouteTarget
 from ..errors import BackendUnavailable, ProviderProtocolError
-from ..catalog.loader import load_provider_catalog
+from ..catalog.snapshot import get_catalog
 from ..catalog.validation import validate_image_operation_request
 from ..http import provider_client, request_with_provider_errors, safe_json_response
 from ..parsers import require_mapping
@@ -56,14 +56,14 @@ def _qwen_edit_payload(req: ImageRequest, target: RouteTarget) -> dict[str, Any]
         payload["negative_prompt"] = req.negative_prompt
     if req.seed is not None:
         payload["seed"] = req.seed
-    for field, value in zip(("image", "image2", "image3"), references, strict=False):
-        payload[field] = value
+    # The image API switched to an array of URL/data-URI objects on 2026-12-18.
+    payload["images"] = [{"url": value} for value in references]
     return payload
 
 
 def build_siliconflow_image_payload(req: ImageRequest, target: RouteTarget) -> dict[str, Any]:
     # 入队和直接调用适配器共用同一合同，避免未知型号借用已知型号能力。
-    catalog = load_provider_catalog()
+    catalog = get_catalog()
     validate_image_operation_request(req, [target], catalog=catalog)
     if target.model == QWEN_IMAGE_EDIT_2509:
         return _qwen_edit_payload(req, target)
@@ -83,7 +83,7 @@ def build_siliconflow_image_payload(req: ImageRequest, target: RouteTarget) -> d
             if spec.provider_field and value is not None:
                 payload[spec.provider_field] = value
         if references:
-            payload["image"] = _provider_image_reference(references[0])
+            payload["images"] = [{"url": _provider_image_reference(references[0])}]
         return payload
 
     # 显式未知型号保留原始尺寸，仅传递调用者明确提供的通用字段；不猜默认步数和引导字段。

@@ -1,7 +1,7 @@
 """Pydantic 请求模型。"""
 from __future__ import annotations
 
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -41,7 +41,7 @@ class ImageRequest(BaseModel):
     reference_images: Optional[list[str]] = Field(None, max_length=MAX_IMAGE_REFERENCE_COUNT)
     mask: Optional[str] = None
     markup: Optional[str] = Field(None, min_length=1, max_length=1024, description="Separate PNG annotation for the first input image")
-    provider_model: Optional[str] = None
+    provider_model: Optional[str] = Field(None, description="Upstream model override for a custom:<id> channel only; omit for catalog models.")
 
     @model_validator(mode="after")
     def default_gif_size(self) -> "ImageRequest":
@@ -73,6 +73,28 @@ class RouteRequest(BaseModel):
     size: Optional[str] = None
 
 
+class PlanReferenceContext(BaseModel):
+    """Safe description of the current form, not uploaded media or admission evidence."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    operation: Literal["text_to_image", "image_to_image", "image_edit", "text_to_video", "image_to_video"]
+    roles: dict[Literal["image", "reference_images", "mask", "markup", "first_frame", "last_frame", "images", "audios", "videos"],
+                Annotated[int, Field(ge=0, le=32)]] = Field(default_factory=dict, max_length=9)
+    mode: Literal["text", "keyframe", "reference"] | None = None
+
+    @model_validator(mode="after")
+    def validate_shape(self) -> "PlanReferenceContext":
+        # Incompatible counts and supported capabilities are warnings, not
+        # validation errors. Only reject mixed or ambiguous metadata shapes.
+        image = not self.operation.endswith("_video")
+        valid_roles = ({"image", "reference_images", "mask", "markup"} if image else
+                       {"first_frame", "last_frame", "images", "audios", "videos"})
+        if self.roles.keys() - valid_roles or (image and self.mode is not None):
+            raise ValueError("reference_context roles or mode do not match the media type")
+        return self
+
+
 class EnhanceRequest(BaseModel):
     """提示词增强请求。"""
 
@@ -85,6 +107,15 @@ class EnhanceRequest(BaseModel):
     target_language: Literal["en"] = "en"
     strength: Literal["auto", "light", "standard", "medium", "strong"] = "auto"
     negative_prompt: Optional[str] = Field(None, max_length=1000)
+    reference_context: PlanReferenceContext | None = None
+    selected_model: Optional[str] = Field(None, max_length=512)
+
+    @model_validator(mode="after")
+    def match_reference_media(self) -> "EnhanceRequest":
+        if self.reference_context and self.media_type != "auto":
+            if self.reference_context.operation.endswith("_video") != (self.media_type == "video"):
+                raise ValueError("reference_context does not match the media type")
+        return self
 
     @field_validator("prompt")
     @classmethod
@@ -114,6 +145,8 @@ class AssistantRequest(BaseModel):
     context: Optional[dict[str, Any]] = None
     images: Optional[list[str]] = None
     image_roles: Optional[list[dict[str, str]]] = None
+    reference_context: PlanReferenceContext | None = None
+    negative_prompt: Optional[str] = Field(None, max_length=1000)
     size: Optional[str] = None
     wait_for_completion: bool = False
     confirm_plan: bool = False
@@ -126,6 +159,11 @@ class AssistantRequest(BaseModel):
             raise ValueError("message 不能为空")
         self.message = normalized
         self.prompt = normalized
+        if self.reference_context and (self.images or self.image_roles):
+            raise ValueError("reference_context cannot be combined with legacy reference fields")
+        if self.reference_context and self.media_type != "auto":
+            if self.reference_context.operation.endswith("_video") != (self.media_type == "video"):
+                raise ValueError("reference_context does not match media_type")
         return self
 
 

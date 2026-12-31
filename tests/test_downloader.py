@@ -275,21 +275,18 @@ class ControlledTmpCleanupTest(unittest.TestCase):
 
 
 class RuntimeStartupCleanupWiringTest(unittest.TestCase):
-    def test_runtime_invokes_controlled_download_tmp_cleanup(self):
+    def test_runtime_does_not_sweep_shared_download_tmp(self):
         runtime_source = (ROOT / "scripts" / "angemedia_gateway" / "runtime.py").read_text(encoding="utf-8")
 
-        self.assertIn("from .media import cleanup_controlled_download_tmp_dir", runtime_source)
-        self.assertIn("cleanup_controlled_download_tmp_dir()", runtime_source)
+        self.assertNotIn("cleanup_controlled_download_tmp_dir()", runtime_source)
 
     def test_runtime_invokes_same_filesystem_self_test(self):
         runtime_source = (ROOT / "scripts" / "angemedia_gateway" / "runtime.py").read_text(encoding="utf-8")
 
         self.assertIn("verify_download_tmp_os_replace_ready", runtime_source)
         self.assertIn("verify_download_tmp_os_replace_ready()", runtime_source)
-        cleanup_pos = runtime_source.index("cleanup_controlled_download_tmp_dir()")
         selftest_pos = runtime_source.index("verify_download_tmp_os_replace_ready()")
         init_db_pos = runtime_source.index("init_db()")
-        self.assertLess(cleanup_pos, selftest_pos)
         self.assertLess(selftest_pos, init_db_pos)
 
 

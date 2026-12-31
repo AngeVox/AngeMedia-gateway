@@ -110,7 +110,7 @@ class ReferenceUploadBatchTest(unittest.TestCase):
         api.upload=async(path,form)=>{posts++;return response(form.getAll('files'));};
         choose(files(16));assert.equal(upload.hasPendingFile(),true);limit=10;
         await assert.rejects(upload.prepare());assert.equal(reads,0);assert.equal(posts,0);
-        choose(files(11));assert.equal(upload.hasPendingFile(),false);assert.deepEqual(await upload.prepare(),[]);
+        choose(files(11));assert.equal(upload.hasPendingFile(),false);await assert.rejects(upload.prepare());assert.equal(posts,0);
         choose(files(10));assert.equal((await upload.prepare()).length,10);assert.equal(posts,1);
         """)
 
@@ -143,3 +143,50 @@ class ReferenceUploadBatchTest(unittest.TestCase):
         selectModel(pro,11);await assert.rejects(controls.prepare(),error=>error.safe?.code==='image_reference_required');assert.equal(posts,4);
         selectModel(pro,10);assert.equal((await controls.prepare()).reference_images.length,10);assert.equal(posts,5);
         """,{'flare':models['openai-flare'],'lite':models['seedream-5-lite'],'pro':models['seedream-5-pro']})
+
+    def test_mixed_library_and_file_references_keep_model_limit_and_never_override_single_slots(self):
+        models={item["id"]:item for item in catalog_api_response(load_provider_catalog())["models"]}
+        self.run_script("""
+        const {multi,single}=JSON.parse(fs.readFileSync(0,'utf8'));
+        const {createOperationControls}=await import('./studio/features/generate-image/operation-controls.js');
+        const target=new FakeElement('div');
+        const refs=[{id:'ref',value:'/uploads/preset.png',label:'Preset'}];
+        const controls=createOperationControls({target,referenceAssets:refs});
+        let reads=0,writes=0;api.get=async()=>{reads++;return {limits:{max_files:10}};};
+        api.upload=async(path,form)=>{writes++;return response(form.getAll('files'));};
+        controls.sync(multi);
+        const picker=walk(target,n=>n.dataset?.operationRefAssets==='reference_images');
+        picker.selectedOptions=refs;
+        const file=walk(target,n=>n.type==='file' && n.multiple); file.files=files(4);file.listeners.change();
+        await assert.rejects(controls.prepare());assert.equal(reads,0);assert.equal(writes,0);
+        file.files=files(3);file.listeners.change();
+        const prepared=await controls.prepare();
+        assert.deepEqual([...controls.values().reference_images,...prepared.reference_images],
+          ['/uploads/preset.png','/uploads/frame0.png','/uploads/frame1.png','/uploads/frame2.png']);
+        controls.sync(single);
+        const one=walk(target,n=>n.dataset?.operationRefAsset==='image');one.value=refs[0].value;
+        const f=walk(target,n=>n.type==='file');f.files=files(1);f.listeners.change();
+        await assert.rejects(controls.prepare());assert.equal(writes,1);assert.equal(reads,1);
+        """, {"multi":models["agnes-2-5"],"single":models["kolors"]})
+
+    def test_agnes_optional_multiple_references_never_drop_invalid_selection(self):
+        models={item['id']:item for item in catalog_api_response(load_provider_catalog())['models']}
+        self.run_script("""
+        const {models}=JSON.parse(fs.readFileSync(0,'utf8'));
+        const {createOperationControls}=await import('./studio/features/generate-image/operation-controls.js');
+        const target=new FakeElement('div');const controls=createOperationControls({target,referenceAssets:[]});let posts=0;
+        api.get=async()=>({limits:{max_files:10}});
+        api.upload=async(path,form)=>{posts++;return response(form.getAll('files'));};
+        for(const model of models) {
+          controls.sync(model);
+          assert.equal(await controls.prepare(),null); // No reference is valid text generation.
+          const file=walk(target,(node)=>node.type==='file' && node.multiple);
+          assert.ok(file);
+          file.files=files(5);file.listeners.change();
+          const before=posts;await assert.rejects(controls.prepare());assert.equal(posts,before);
+          file.files=files(4);file.listeners.change();
+          assert.deepEqual((await controls.prepare()).reference_images,files(4).map(file=>'/uploads/'+file.name));
+          assert.equal(posts,before+1);
+          controls.clear();
+        }
+        """,{'models':[models[key] for key in ('agnes-2-0','agnes-2-1','agnes-2-5')]})

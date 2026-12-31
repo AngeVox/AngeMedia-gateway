@@ -17,9 +17,11 @@ export function mediaProgressKey(job, assets = []) {
   const code = job.error_code;
   if (job.status === 'failed') {
     if (code === 'video_submit_queue_full') return 'queue_full';
-    if (['ambiguous_submit', 'video_submit_ambiguous', 'video_submit_dispatch_pending'].includes(code) || job.error_category === 'ambiguous_submit') return 'uncertain';
+    if (['ambiguous_submit', 'video_submit_ambiguous', 'video_submit_dispatch_pending', 'image_submit_ambiguous',
+      'image_provider_result_unresolved'].includes(code) || job.error_category === 'ambiguous_submit') return 'uncertain';
     if (['video_poll_timeout', 'video_pipeline_timeout', 'image_poll_timeout', 'image_import_timeout'].includes(code)) return 'timeout';
-    if (['video_asset_import_failed', 'video_result_missing_url', 'video_asset_url_rejected', 'asset_import_failed', 'download_failed'].includes(code)) return 'save_failed';
+    if (['video_asset_import_failed', 'video_result_missing_url', 'video_asset_url_rejected', 'asset_import_failed',
+      'download_failed', 'image_delivery_failed'].includes(code) || job.error_category === 'image_delivery') return 'save_failed';
     if (code === 'action_execution_connection_changed') return 'connection';
     if (['action_execution_policy_denied', 'action_execution_reference_changed', 'action_execution_conditions_changed',
       'action_execution_receipt_changed', 'action_execution_job_changed', 'action_execution_target_changed',
@@ -39,5 +41,9 @@ export function mediaProgressKey(job, assets = []) {
 
 export function mediaProgress(job, assets) {
   const key = mediaProgressKey(job, assets);
-  return key === 'queue_full' ? displayJobErrorHint(job) : t('assistant.media.' + key);
+  if (key === 'queue_full' || (job?.status === 'failed' &&
+      ['image_submit_ambiguous', 'image_provider_result_unresolved', 'image_delivery_failed'].includes(job.error_code))) {
+    return displayJobErrorHint(job);
+  }
+  return t('assistant.media.' + key);
 }

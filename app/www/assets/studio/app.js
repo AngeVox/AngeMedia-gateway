@@ -4,7 +4,7 @@ import { clearSession, captureSessionScope, getSessionContext, invalidateExterna
 import { setUnauthorizedHandler, setSessionContextProvider } from './api.js';
 import { startSessionLifecycle } from './components/session-lifecycle.js';
 import { el, mount } from './components/dom.js';
-import { initTheme } from './lib/theme.js';
+import { initTheme, initLayout } from './lib/theme.js';
 import { render as renderLogin } from './pages/login.js?v=web-studio-2j';
 import { render as renderDashboard } from './pages/dashboard.js?v=web-studio-2j';
 import { render as renderGenImage } from './pages/generate-image.js?v=web-studio-2j';
@@ -119,6 +119,7 @@ router.onNotFound(notFound);
 
 if (!location.hash) location.hash = '#/dashboard';
 
+initLayout();
 initTheme();
 renderShell();
 router.start();

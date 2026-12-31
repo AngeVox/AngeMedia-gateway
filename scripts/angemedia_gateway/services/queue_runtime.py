@@ -78,15 +78,17 @@ class QueueRuntimeService:
     def summary(self) -> dict[str, Any]:
         settings = self._settings()
         active = self._active_counts()
+        managed = self._can_manage()
         return {
             "backend": settings.backend,
             "enabled": settings.enabled,
-            "can_switch": self._can_manage(),
-            "platform": "fnos" if self._can_manage() else "external",
+            "can_switch": managed,
+            "platform": "fnos" if managed else "external",
             "redis_configured": bool(self._saved_redis_url()),
             "active_jobs": active["jobs"],
             "active_dispatches": active["dispatches"],
-            "processes": self._process_summary(),
+            # External deployments do not own fnOS PID files; unknown is not stopped.
+            "processes": self._process_summary() if managed else {name: None for name in _PROCESS_MODULES},
         }
 
     def detect_redis(self, redis_url: str | None = None) -> dict[str, Any]:

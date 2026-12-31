@@ -76,6 +76,20 @@ class AssetsPaginationTest(unittest.TestCase):
         injected = self.client.get('/v1/assets', params={'job_id': "' OR 1=1 --"}).json()
         self.assertEqual(injected['total'], 0)
 
+    def test_library_query_paginates_matching_images_and_treats_wildcards_literally(self):
+        self.login_admin()
+        for suffix in ('A', 'B', 'C'):
+            self._insert_test_asset('poster-' + suffix, filename='春日_50%.png')
+        self._insert_test_asset('other', filename='春日050x.png')
+        self._insert_test_asset('clip', filename='春日_50%.mp4', media_type='video')
+        params = {'q': '_50%', 'media_type': 'image', 'limit': 2}
+        first = self.client.get('/v1/assets', params=params).json()
+        last = self.client.get('/v1/assets', params={**params, 'offset': 2}).json()
+        self.assertEqual((first['total'], last['summary']['total']), (3, 3))
+        self.assertEqual({a['id'] for a in first['data'] + last['data']}, {'poster-A', 'poster-B', 'poster-C'})
+        self.assertEqual(self.client.get('/v1/assets', params={'q': 'POSTER-b'}).json()['total'], 1)
+        self.assertEqual(self.client.get('/v1/assets', params={'q': 'x' * 121}).status_code, 422)
+
     def test_invalid_query_values_are_rejected(self):
         self.login_admin()
         for params in ({'limit': 0}, {'limit': 501}, {'offset': -1}, {'media_type': 'all'},

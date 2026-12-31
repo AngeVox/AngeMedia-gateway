@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import uuid
 from contextlib import closing
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import HTTPException
 
@@ -89,14 +89,37 @@ def config_snapshot(mask: bool = True) -> dict[str, Any]:
 
 
 def builtin_provider_enabled(provider_id: str) -> bool:
-    runtime = get_provider_runtime_config(provider_id)
+    return enabled_from_settings(provider_id, get_provider_runtime_config(provider_id), get_config)
+
+
+def enabled_from_settings(provider_id: str, runtime: dict[str, Any] | None, read_setting: Callable[[str, str], str]) -> bool:
     if runtime is not None and runtime.get("enabled") is not None:
         return bool(runtime["enabled"])
     key = BUILTIN_PROVIDER_CONFIG_KEYS.get(provider_id)
     if not key:
         return True
     default = "false" if provider_id in {"pollinations", "bytedance"} else "true"
-    return get_config(key, default).strip().lower() in {"1", "true", "yes", "on"}
+    return read_setting(key, default).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def public_model_configuration(provider_ids: set[str]) -> tuple[set[str], list[dict[str, Any]]]:
+    """One read snapshot for a model listing; only fetch public fields and enable flags."""
+    keys = tuple(BUILTIN_PROVIDER_CONFIG_KEYS.values())
+    placeholders = ",".join("?" for _ in keys)
+    with closing(db_connect()) as conn:
+        conn.execute("BEGIN")
+        overrides = {r["provider_id"]: dict(r) for r in conn.execute(
+            "SELECT provider_id, enabled FROM provider_runtime_configs")}
+        saved = {r["key"]: r["value"] for r in conn.execute(
+            f"SELECT key, value FROM config WHERE key IN ({placeholders})", keys)}
+        custom = [dict(r) for r in conn.execute(
+            "SELECT id, name, default_model FROM custom_providers WHERE enabled=1 "
+            "ORDER BY sort_order ASC, created_at DESC")]
+
+    def setting(key: str, default: str) -> str:
+        return saved.get(key, os.getenv(key, default))
+
+    return {pid for pid in provider_ids if enabled_from_settings(pid, overrides.get(pid), setting)}, custom
 
 
 def set_builtin_provider_enabled(provider_id: str, enabled: bool) -> None:

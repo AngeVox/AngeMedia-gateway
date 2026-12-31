@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -18,14 +19,19 @@ from urllib.parse import urlsplit
 from ..error_diagnostics import classify_provider_error
 from ..assistant_async import settle_on_cancel
 from ..job_sanitizer import sanitize_error_text
-from ..providers.catalog.loader import load_provider_catalog
-from ..repositories.assets import list_assets
+from ..providers.catalog.snapshot import get_catalog
+from ..providers.catalog.api import model_api_response
+from ..providers.catalog.policy import policy_api_response
+from ..db.connection import db_transaction
+from ..helpers import now_iso
+from ..repositories.assets import list_assets, summarize_assets
 from ..repositories.job_attempts import list_job_attempts
-from ..repositories.job_dispatches import list_job_dispatches
+from ..repositories.job_dispatches import summarize_job_dispatches
 from ..repositories.jobs import get_job
 from ..repositories.settings import list_custom_providers
 from ..security import redact_secret_text, validate_task_id
-from .assistant_knowledge_base import search_assistant_knowledge
+from .assistant_knowledge_base import catalog_media_type, catalog_overview_query, identity_query, search_assistant_knowledge
+from .assistant_config_service import configured_assistant_model
 from .assistant_skills import AssistantSkill
 from .assistant_network_probe import probe_builtin_provider_network
 from .diagnostics_summary import DiagnosticsSummaryService
@@ -95,8 +101,8 @@ def _sanitize_string(value: Any, *, limit: int = 1200) -> str:
     return text[:limit]
 
 
-def sanitize_assistant_tool_value(value: Any, *, depth: int = 0) -> Any:
-    if depth > 6:
+def sanitize_assistant_tool_value(value: Any, *, depth: int = 0, max_depth: int = 6) -> Any:
+    if depth > max_depth:
         return "[truncated]"
     if value is None or isinstance(value, (bool, int, float)):
         return value
@@ -109,10 +115,10 @@ def sanitize_assistant_tool_value(value: Any, *, depth: int = 0) -> Any:
                 break
             if _is_sensitive_key(key):
                 continue
-            out[str(key)[:128]] = sanitize_assistant_tool_value(item, depth=depth + 1)
+            out[str(key)[:128]] = sanitize_assistant_tool_value(item, depth=depth + 1, max_depth=max_depth)
         return out
     if isinstance(value, (list, tuple)):
-        return [sanitize_assistant_tool_value(item, depth=depth + 1) for item in list(value)[:50]]
+        return [sanitize_assistant_tool_value(item, depth=depth + 1, max_depth=max_depth) for item in list(value)[:50]]
     return _sanitize_string(value)
 
 
@@ -138,22 +144,20 @@ def _require_job_id(args: dict[str, Any]) -> str:
 
 def _job_safe_summary(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
     job_id = _require_job_id(args)
-    job = get_job(job_id)
-    if job is None:
-        raise AssistantToolNotFound("job not found")
-    assets = list_assets(job_id=job_id, limit=10, offset=0)
+    asset_limit = 10
+    with db_transaction() as conn:
+        job = get_job(job_id, conn=conn)
+        if job is None:
+            raise AssistantToolNotFound("job not found")
+        assets = list_assets(job_id=job_id, limit=asset_limit, offset=0, conn=conn)
+        asset_count = summarize_assets(job_id=job_id, conn=conn)["total"]
+        attempts = list_job_attempts(job_id, limit=5, conn=conn)
+        dispatch = summarize_job_dispatches(job_id, conn=conn)
     asset_paths = [
         path
         for path in (_controlled_asset_path(item.get("url_path")) for item in assets)
         if path
     ]
-    attempts = list_job_attempts(job_id, limit=5)
-    dispatches = list_job_dispatches(job_id, limit=100)
-    dispatch_counts: dict[str, int] = {}
-    for dispatch in dispatches:
-        state = str(dispatch.get("status") or "unknown")
-        dispatch_counts[state] = dispatch_counts.get(state, 0) + 1
-    latest_dispatch = dispatches[-1] if dispatches else None
     data = {
         "job_id": job_id,
         "kind": job.get("kind"),
@@ -173,8 +177,15 @@ def _job_safe_summary(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
         "external_task_present": bool(job.get("external_task_id")),
         "created_at": job.get("created_at"),
         "updated_at": job.get("updated_at"),
-        "asset_count": len(assets),
+        "completed_at": job.get("completed_at"),
+        "observed_at": now_iso(),
+        "asset_count": asset_count,
+        "asset_count_scope": "local_linked_records",
+        "asset_page_count": len(assets),
+        "asset_page_limit": asset_limit,
+        "asset_has_more": asset_count > len(assets),
         "asset_paths": asset_paths,
+        "asset_file_access_verified": False,
         "recent_attempts": [
             {
                 "attempt": item.get("attempt_number"),
@@ -185,14 +196,9 @@ def _job_safe_summary(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
             }
             for item in attempts
         ],
-        "dispatch": {
-            "total": len(dispatches),
-            "status_counts": dispatch_counts,
-            "latest_status": None if latest_dispatch is None else latest_dispatch.get("status"),
-            "latest_error": None if latest_dispatch is None else sanitize_error_text(latest_dispatch.get("last_error"), limit=240),
-        },
+        "dispatch": dispatch,
     }
-    summary = '已读取这条任务的最新记录；是否已生成及作品能否打开，应结合任务状态和作品记录判断。'
+    summary = '已读取本地任务与投递记录；无关联作品仅表示当前未找到本地作品记录，不证明上游未生成或未扣费。'
     return data, summary
 
 
@@ -207,8 +213,15 @@ def _failure_diagnostic(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
         "retryable": bool(job.get("retryable")),
         "gateway_stage": job.get("gateway_stage"),
     }
+    classification_source = "recorded" if classification["error_category"] else "unclassified"
     if not classification["error_category"] and job.get("error_message"):
-        classification = classify_provider_error(sanitize_error_text(job.get("error_message"), limit=500))
+        inferred = classify_provider_error(sanitize_error_text(job.get("error_message"), limit=500))
+        classification["error_category"] = inferred.get("error_category")
+        classification["human_hint"] = (
+            "该分类来自旧错误文本推断，不能确认提交结果或是否可重试。"
+            "如需再次提交，请先核对原任务及渠道扣费记录。"
+        )
+        classification_source = "legacy_text_inference"
     data = {
         "job_id": job_id,
         "status": job.get("status"),
@@ -217,35 +230,37 @@ def _failure_diagnostic(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
         "error_category": sanitize_error_text(classification.get("error_category"), limit=128),
         "human_hint": sanitize_error_text(classification.get("human_hint"), limit=300),
         "retryable": bool(classification.get("retryable")),
+        "classification_source": classification_source,
         "gateway_stage": sanitize_error_text(classification.get("gateway_stage"), limit=128),
+        "external_task_present": bool(job.get("external_task_id")),
+        "created_at": job.get("created_at"),
+        "completed_at": job.get("completed_at"),
+        "updated_at": job.get("updated_at"),
+        "observed_at": now_iso(),
     }
-    summary = '已读取这条任务的诊断记录；失败原因按观察值解释，不能仅凭可重试标记再次提交。'
+    summary = '已读取本地诊断记录；可重试标记不代表安全或授权重提。提交未确认时请先核对原任务及扣费。'
     return data, summary
 
 
 def _diagnostics_summary(_args: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    data = DiagnosticsSummaryService().summary()
+    data = DiagnosticsSummaryService().assistant_summary()
     runtime = data.get("runtime") or {}
     queue = data.get("queue") or {}
     database = data.get("database") or {}
     summary = (
         f"runtime {runtime.get('version') or 'unknown'}; "
-        f"queue={queue.get('backend') or 'unknown'} healthy={bool(queue.get('healthy'))}; "
+        f"queue={queue.get('backend') or 'unknown'} check_scope={queue.get('check_scope')} healthy={queue.get('healthy')}; "
         f"database_reachable={bool(database.get('reachable'))}"
     )
     return data, summary
 
 
 def _queue_status(_args: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    full = DiagnosticsSummaryService().summary()
-    data = {
-        "queue": full.get("queue") or {},
-        "dispatches": full.get("dispatches") or {},
-    }
+    data = DiagnosticsSummaryService().assistant_queue_summary()
     queue = data["queue"]
     summary = (
         f"queue backend={queue.get('backend') or 'unknown'} "
-        f"healthy={bool(queue.get('healthy'))} active={int(queue.get('active_total') or 0)}"
+        f"check_scope={queue.get('check_scope')} healthy={queue.get('healthy')} active={int(queue.get('active_total') or 0)}"
     )
     return data, summary
 
@@ -360,58 +375,102 @@ async def _network_probe(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
     return data, f"network probe {provider_id}: {status}; dns={dns_class}"
 
 
-def _find_catalog_model(query: str):
-    catalog = load_provider_catalog()
+def _find_catalog_model(query: str, catalog):
     wanted = query.strip().lower()
-    exact = []
-    for model in catalog.models:
-        values = {model.id.lower(), model.provider_model.lower(), *(alias.lower() for alias in model.aliases)}
-        if wanted in values:
-            exact.append(model)
-    if not exact:
-        return None
-    exact.sort(key=lambda item: (item.status == "reserved", item.id))
-    return exact[0]
+    # Editable labels cannot shadow an actual model ID or a stable selector.
+    by_id = next((m for m in catalog.models if m.id.lower() == wanted), None)
+    if by_id:
+        return by_id
+    stable = [m for m in catalog.models if wanted in {m.provider_model.lower(), *(a.lower() for a in m.aliases)}]
+    matches = stable or [m for m in catalog.models if m.display_name.lower() == wanted]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _catalog_model_capabilities(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
     query = str(args.get("model") or "").strip()
     if not query:
         raise AssistantToolError("model is required")
-    model = _find_catalog_model(query)
+    catalog = get_catalog()
+    model = _find_catalog_model(query, catalog)
     if model is None:
         raise AssistantToolNotFound("model not found in catalog")
-    operations = {
+    published = model_api_response(model)
+    # The same validated catalog projection as Studio. Keep the assistant
+    # response compact, and preserve each operation's own reference group limits.
+    data = {key: published[key] for key in (
+        "provider_model", "media_type", "display_name", "status", "selectable", "capabilities",
+        "size_presets", "size", "ref_input_spec", "video_contract", "tags", "policy",
+    )}
+    data.update({"model_id": published["id"], "provider": published["provider_id"]})
+    data["operations"] = {
         name: {
-            "supported": bool(spec.supported),
-            "reference_roles": sorted({role for ref in spec.refs for role in ref.roles}),
-            "reference_max_total": max((ref.max_total or 0 for ref in spec.refs), default=0) or None,
+            "supported": spec["supported"],
+            "reference_roles": sorted({role for ref in spec["refs"] for role in ref["roles"]}),
+            "reference_max_total": spec["refs"][0]["max_total"] if len(spec["refs"]) == 1 else None,
+            "refs": [{k: v for k, v in ref.items() if k in {"roles", "max_total", "formats", "required", "provider_format"}}
+                     for ref in spec["refs"]],
+            "params": {param: {k: v for k, v in detail.items() if v is not None and v != [] and k != "provider_field"}
+                       for param, detail in spec["params"].items()},
         }
-        for name, spec in model.operations.items()
+        for name, spec in published["operations"].items()
     }
-    data = {
-        "model_id": model.id,
-        "provider": model.provider,
-        "provider_model": model.provider_model,
-        "media_type": model.media_type,
-        "display_name": model.display_name,
-        "status": model.status,
-        "selectable": model.selectable,
-        "capabilities": dict(model.capabilities),
-        "size_presets": list(model.size_presets),
-        "operations": operations,
-        "tags": list(model.tags),
-    }
+    if data["policy"]["review_status"] == "unknown":
+        provider = catalog.providers_by_id.get(model.provider)
+        if provider is not None:
+            data["provider_policy"] = policy_api_response(provider.policy)
+    data["evidence_scope"] = "static_catalog"
+    data["account_access_verified"] = False
+    data["generation_verified"] = False
     supported = [name for name, value in model.capabilities.items() if value]
-    return data, f"{model.id}: {', '.join(supported) if supported else 'no declared capabilities'}"
+    return data, f"{model.id}: {', '.join(supported) if supported else 'no declared capabilities'} (catalog only; account access and generation not verified)"
+
+
+def _catalog_overview(query: str) -> dict[str, Any]:
+    # Discovery is deliberately compact; detailed per-model constraints stay
+    # in catalog_model_capabilities and are never copied into FAQ text.
+    text = query.lower()
+    media_type = catalog_media_type(text)
+    catalog = get_catalog()
+    providers = {provider.id for provider in catalog.providers
+                 if provider.id.lower() in text or provider.display_name.lower() in text}
+    models = [m for m in catalog.models if m.selectable
+              and (media_type is None or m.media_type == media_type)
+              and (not providers or m.provider in providers)]
+    entries = []
+    for model in models:
+        entry = {"model_id": model.id, "name": model.display_name, "media_type": model.media_type,
+                 "capabilities": [name for name, enabled in model.capabilities.items() if enabled]}
+        policy = policy_api_response(model.policy)
+        if policy["reviewed_lifecycle"] in {"legacy_unverified", "retired"}:
+            entry["reviewed_lifecycle"] = policy["reviewed_lifecycle"]
+            entry["review_status"] = policy["review_status"]
+        if len(entries) >= 40 or len(json.dumps([*entries, entry], ensure_ascii=False, separators=(",", ":"))) > 4200:
+            break
+        entries.append(entry)
+    return {"models": entries, "selectable_in_catalog": len(models), "truncated": len(entries) < len(models),
+            "evidence_scope": "static_catalog", "account_access_verified": False, "generation_verified": False}
 
 
 def _local_knowledge_base(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
     query = str(args.get("query") or "").strip()
     if not query:
         raise AssistantToolError("knowledge query is required")
-    hits = search_assistant_knowledge(query, limit=int(args.get("limit") or 4))
-    return {"hits": hits, "count": len(hits)}, f"local knowledge: {len(hits)} hit(s)"
+    wants_catalog = catalog_overview_query(query)
+    limit = int(args.get("limit") or 4)
+    hits = search_assistant_knowledge(query, limit=min(limit, 2) if wants_catalog else limit)
+    data = {"hits": hits, "count": len(hits), "source_scope": "bundled_public_knowledge"}
+    if wants_catalog:
+        data["catalog_overview"] = _catalog_overview(query)
+    if identity_query(query):
+        data["assistant_identity"] = {
+            "configured_model_alias": configured_assistant_model() or None,
+            "identity_verified": False,
+            "note": "The configured alias is not proof of the provider's underlying model.",
+        }
+    summary = f"local knowledge: {len(hits)} hit(s)" if hits else "No matching public local knowledge was found; this does not establish that the feature or model is absent."
+    if wants_catalog:
+        summary += f" Static catalog entries: {len(data['catalog_overview']['models'])}; account access not verified."
+    return data, summary
 
 
 class AssistantToolRegistry:
@@ -463,7 +522,9 @@ class AssistantToolExecutor:
             data, summary = payload
         except (TypeError, ValueError) as exc:
             raise AssistantToolError("tool returned an invalid result") from exc
-        safe_data = sanitize_assistant_tool_value(data)
+        # Catalog operation presets have one extra level (preset value/label).
+        # Keep the existing shape, item limits and redaction of every scalar.
+        safe_data = sanitize_assistant_tool_value(data, max_depth=7 if tool_name == "catalog_model_capabilities" else 6)
         if not isinstance(safe_data, dict):
             safe_data = {"result": safe_data}
         return AssistantToolResult(

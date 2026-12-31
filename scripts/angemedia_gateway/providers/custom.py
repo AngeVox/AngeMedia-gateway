@@ -7,7 +7,7 @@ from ..reference_images import collect_image_reference_values
 from ..schemas import ImageRequest
 from .base import BackendUnavailable
 from .endpoint_policy import validate_provider_base_url
-from .custom_capabilities import validate_custom_image_request
+from .custom_capabilities import CUSTOM_IMAGE_EDIT_OPTIONS, CUSTOM_IMAGE_GENERATE_OPTIONS, validate_custom_image_request
 from .http import provider_client, request_with_provider_errors, safe_json_response
 from .image.openai_compatible import openai_image_file_part
 from .parsers import require_mapping
@@ -36,14 +36,10 @@ async def _custom_generate(
         "size": req.size,
         "response_format": req.response_format,
     }
-    if req.quality:
-        payload["quality"] = req.quality
-    if req.user:
-        payload["user"] = req.user
-    if req.negative_prompt:
-        payload["negative_prompt"] = req.negative_prompt
-    if req.seed is not None:
-        payload["seed"] = req.seed
+    for field in CUSTOM_IMAGE_GENERATE_OPTIONS:
+        value = getattr(req, field)
+        if value or (field == "seed" and value is not None):
+            payload[field] = value
 
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -87,10 +83,9 @@ async def _custom_edit(
         "n": "1",
         "size": req.size,
     }
-    if req.quality:
-        form["quality"] = req.quality
-    if req.user:
-        form["user"] = req.user
+    for field in CUSTOM_IMAGE_EDIT_OPTIONS:
+        if value := getattr(req, field):
+            form[field] = value
 
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     async with provider_client(provider_id=provider_id) as client:

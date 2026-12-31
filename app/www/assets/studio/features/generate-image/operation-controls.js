@@ -1,6 +1,7 @@
 import { t } from '../../i18n.js';
 import { ApiError } from '../../api.js';
 import { el, mount } from '../../components/dom.js';
+import { confirmModal } from '../../components/modal.js?v=web-studio-2j';
 import { field, input, select, textarea } from '../../components/forms.js';
 import {
   getImageEditOperation,
@@ -12,6 +13,8 @@ import {
   requiresPublicReferenceUrl,
 } from './operation-capabilities.js';
 import { createReferenceUpload } from './reference-upload.js';
+
+import { createReferencePicker } from './reference-picker.js';
 
 const HIDDEN_PARAMS = new Set(['prompt', 'size']);
 const ADVANCED_PARAMS = new Set(['negative_prompt', 'seed', 'steps', 'guidance']);
@@ -134,28 +137,6 @@ function renderParamControl(name, spec) {
   return null;
 }
 
-function assetOptions(referenceAssets) {
-  return referenceAssets.map((asset) => ({ value: asset.value, label: asset.label }));
-}
-
-function renderAssetControl(referenceAssets, { multiple = false, name = 'operation_image_asset', dataset = {} } = {}) {
-  const options = multiple
-    ? assetOptions(referenceAssets)
-    : [
-      {
-        value: '',
-        label: referenceAssets.length ? t('generateImage.referenceAssetNone') : t('generateImage.referenceAssetEmpty'),
-      },
-      ...assetOptions(referenceAssets),
-    ];
-  return select(options, {
-    name,
-    multiple,
-    size: multiple ? Math.min(6, Math.max(2, referenceAssets.length)) : undefined,
-    dataset,
-  });
-}
-
 function selectedValues(control) {
   if (!control) return [];
   if (control.multiple) {
@@ -174,6 +155,13 @@ export function createOperationControls({ target, referenceAssets = [], onOperat
   let disposed = false;
   let currentModel = null;
   let currentOperationName = 'text_to_image';
+  let currentReferenceOperation = 'text_to_image';
+  let pickers = [];
+  function assetPicker(attrs, accepts) {
+    const picker = createReferencePicker({ ...attrs, initial: referenceAssets, accepts });
+    pickers.push(picker); return picker;
+  }
+  function closePickers() { pickers.forEach(p => p.close()); pickers = []; }
   const controls = new Map();
   const refControls = new Map();
 
@@ -186,7 +174,7 @@ export function createOperationControls({ target, referenceAssets = [], onOperat
   const singleReferenceUpload = createReferenceUpload({ target: singleUploadTarget });
   const multiReferenceUpload = createReferenceUpload({
     target: multiUploadTarget, multiple: true,
-    maxFiles: () => refLimit(imageReferenceSpecs(currentModel, 'image_edit')[0]),
+    maxFiles: () => refLimit(imageReferenceSpecs(currentModel, currentReferenceOperation)[0]),
   });
   const uploads = [singleReferenceUpload, multiReferenceUpload, ...auxiliary.map(({ upload }) => upload)];
 
@@ -197,8 +185,9 @@ export function createOperationControls({ target, referenceAssets = [], onOperat
   function clearControls() {
     currentModel = null;
     currentOperationName = 'text_to_image';
+    currentReferenceOperation = 'text_to_image';
     controls.clear();
-    refControls.clear();
+    refControls.clear(); closePickers();
     clearUploadState();
     target.hidden = true;
     mount(target);
@@ -207,7 +196,7 @@ export function createOperationControls({ target, referenceAssets = [], onOperat
   function render(model, operationName) {
     if (disposed) return;
     controls.clear();
-    refControls.clear();
+    refControls.clear(); closePickers();
     clearUploadState();
     currentModel = model;
     currentOperationName = operationName;
@@ -217,13 +206,25 @@ export function createOperationControls({ target, referenceAssets = [], onOperat
     const animationFields = [];
     const advancedFields = [];
     const referenceFields = [];
+    const roleGroup = (title, ...nodes) => el('section', { class: 'reference-role' },
+      el('h3', { class:'reference-role-title' }, t(title)), ...nodes);
     const hasEdit = Boolean(getImageEditOperation(model));
     if (hasEdit && getTextToImageOperation(model)) {
       const operationControl = select([
         { value: 'text_to_image', label: t('generateImage.operationGenerate') },
         { value: 'image_edit', label: t('generateImage.operationEdit') },
       ], { value: operationName, name: 'operation_mode' });
-      operationControl.addEventListener('change', () => render(model, operationControl.value));
+      operationControl.addEventListener('change', () => {
+        const next = operationControl.value;
+        if (next === operationName) return;
+        if (!hasReferences()) { render(model, next); return; }
+        operationControl.value = operationName;
+        confirmModal({ title: t('assistantPlan.switchTitle'), message: t('assistantPlan.switchClearsReferences'),
+          confirmLabel: t('common.confirm'), cancelLabel: t('common.cancel'),
+          onConfirm: () => {
+            if (!disposed && target.isConnected && currentModel === model && currentOperationName === operationName) render(model, next);
+          } });
+      });
       fields.push(field(t('generateImage.operation'), operationControl));
     }
 
@@ -246,83 +247,55 @@ export function createOperationControls({ target, referenceAssets = [], onOperat
     if (operationName === 'text_to_image' && !hasEdit && getImageToImageOperation(model)) {
       referenceOperation = 'image_to_image';
     }
+    currentReferenceOperation = referenceOperation;
     const canAnnotate = auxiliaryReferenceSpecs(model, referenceOperation, 'markup').length > 0;
     if (canAnnotate) {
-      const original = renderAssetControl(referenceAssets, { name: 'operation_original_asset' });
-      refControls.set('imageAsset', original);
-      referenceFields.push(field(t('generateImage.uploadOriginal'), singleUploadTarget, {
+      const original = assetPicker({ name: 'operation_original_asset' });
+      refControls.set('imageAsset', original.control);
+      referenceFields.push(roleGroup('picker.sourceRole', field(t('generateImage.uploadOriginal'), singleUploadTarget, {
         help: t('generateImage.originalHelp'), className: 'span-2',
-      }), field(t('generateImage.originalAsset'), original));
+      }), original.field(t('generateImage.originalAsset'))));
     }
     const refs = imageReferenceSpecs(model, referenceOperation);
+    if (refs.length) referenceFields.push(el('p', { class: 'field-help span-2' }, t('generateImage.queueReferenceHelp')));
     refs.forEach((ref, index) => {
       const limit = refLimit(ref);
-      const isMulti = referenceOperation === 'image_edit' && limit > 1;
+      const isMulti = limit > 1;
       const publicUrlOnly = requiresPublicReferenceUrl(ref);
 
-      const assetControl = renderAssetControl(referenceAssets, {
+      const assetControl = assetPicker({
         multiple: isMulti,
         name: isMulti ? 'operation_reference_assets_' + index : 'operation_image_asset_' + index,
         dataset: isMulti ? { operationRefAssets: 'reference_images' } : { operationRefAsset: 'image' },
       });
-      refControls.set(isMulti ? 'referenceAssets' : 'imageAsset', assetControl);
+      refControls.set(isMulti ? 'referenceAssets' : 'imageAsset', assetControl.control);
       const uploadTarget = isMulti ? multiUploadTarget : singleUploadTarget;
       const localHelp = publicUrlOnly
         ? t('generateImage.relayLocalReferenceHelp')
         : (isMulti ? t('generateImage.uploadReferencesHelp') : t('generateImage.uploadReferenceHelp'));
-      referenceFields.push(field(
+      referenceFields.push(roleGroup('picker.imageRole', field(
         isMulti ? t(canAnnotate ? 'generateImage.uploadAdditional' : 'generateImage.uploadReferences') : t('generateImage.uploadReference'),
         uploadTarget,
         { help: localHelp, className: 'span-2' },
-      ));
-      referenceFields.push(field(
+      ), assetControl.field(
         isMulti ? t(canAnnotate ? 'generateImage.additionalAssets' : 'generateImage.referenceAssets') : t('generateImage.referenceAsset'),
-        assetControl,
         { help: publicUrlOnly ? t('generateImage.relayAssetReferenceHelp') : (isMulti ? t('generateImage.referenceAssetsHelp') : t('generateImage.referenceAssetHelp')) },
-      ));
-
-      if (Array.isArray(ref?.formats) && ref.formats.includes('url')) {
-        if (isMulti) {
-          const urlControl = textarea({
-            name: 'operation_reference_urls_' + index,
-            rows: 4,
-            autocomplete: 'off',
-            placeholder: t('generateImage.referenceUrlsPlaceholder'),
-            dataset: { operationRefUrls: 'reference_images' },
-          });
-          refControls.set('referenceUrls', urlControl);
-          referenceFields.push(field(t('generateImage.referenceUrls'), urlControl, {
-            help: t('generateImage.referenceUrlsHelp').replace('{count}', String(limit)),
-            className: 'span-2',
-          }));
-        } else {
-          const urlControl = input({
-            name: 'operation_image_' + index,
-            type: 'url',
-            autocomplete: 'off',
-            placeholder: t('generateImage.imageReferencePlaceholder'),
-            dataset: { operationRef: 'image' },
-          });
-          refControls.set('imageUrl', urlControl);
-          referenceFields.push(field(t('generateImage.imageReference'), urlControl, {
-            help: publicUrlOnly ? t('generateImage.publicUrlRequired') : t('generateImage.imageReferenceHelp'),
-          }));
-        }
-      }
+      )));
     });
 
     const maskFields = [];
     for (const { role, target: uploadTarget } of auxiliary) {
       if (!auxiliaryReferenceSpecs(model, referenceOperation, role).length) continue;
       const isMarkup = role === 'markup';
-      const assets = isMarkup ? referenceAssets.filter(asset => /\.png$/i.test(asset.value)) : referenceAssets;
-      const control = renderAssetControl(assets, { name: `operation_${role}_asset` });
+      const picker = assetPicker({ name: `operation_${role}_asset` }, isMarkup ? asset => /\.png$/i.test(asset.value) : undefined);
+      const control = picker.control;
       refControls.set(`${role}Asset`, control);
       const nodes = [field(t(isMarkup ? 'generateImage.uploadMarkup' : 'generateImage.uploadMask'), uploadTarget, {
         help: t(isMarkup ? 'generateImage.uploadMarkupHelp' : 'generateImage.uploadMaskHelp'), className: 'span-2',
-      }), field(t(`generateImage.${role}Asset`), control, { help: t(`generateImage.${role}AssetHelp`) })];
-      if (!isMarkup) maskFields.push(...nodes);
-      referenceFields.push(...nodes);
+      }), picker.field(t(`generateImage.${role}Asset`), { help: t(`generateImage.${role}AssetHelp`) })];
+      const group = roleGroup(isMarkup ? 'picker.markupRole' : 'picker.maskRole', ...nodes);
+      if (!isMarkup) maskFields.push(group, ...nodes);
+      referenceFields.push(group);
     }
 
     const formatControl = controls.get('output_format');
@@ -369,7 +342,7 @@ export function createOperationControls({ target, referenceAssets = [], onOperat
         dataset: { creationReferences: 'true' },
       },
         el('summary', {}, t('creation.references')),
-        el('div', { class: 'form-grid' }, referenceFields),
+        el('div', { class: 'reference-layout' }, referenceFields),
       ) : null,
       advancedFields.length ? el('details', { class: 'list-disclosure', dataset: { creationAdvanced: 'true' } },
         el('summary', {}, t('creation.advanced')),
@@ -402,17 +375,9 @@ export function createOperationControls({ target, referenceAssets = [], onOperat
 
     const asset = selectedValues(refControls.get('imageAsset'))[0];
     if (asset) result.image = asset;
-    if (currentOperationName === 'image_edit') {
+    if (refControls.has('referenceAssets')) {
       const references = selectedValues(refControls.get('referenceAssets'));
-      const urlReferences = String(refControls.get('referenceUrls')?.value || '')
-        .split(/\r?\n/)
-        .map((value) => value.trim())
-        .filter(Boolean);
-      const combined = [...references, ...urlReferences];
-      if (combined.length) result.reference_images = combined;
-    } else if (!asset) {
-      const url = String(refControls.get('imageUrl')?.value || '').trim();
-      if (url) result.image = url;
+      if (references.length) result.reference_images = references;
     }
     for (const { role } of auxiliary) {
       const control = refControls.get(`${role}Asset`);
@@ -420,6 +385,34 @@ export function createOperationControls({ target, referenceAssets = [], onOperat
       if (value) result[role] = value;
     }
     return result;
+  }
+
+  // Planning needs only the same active roles/counts the form would submit;
+  // never call prepare/capture here (those can upload the actual media).
+  function referenceContext() {
+    const selected = values();
+    const roles = {};
+    const add = (role, count) => { if (count) roles[role] = count; };
+    add('image', Number(!!selected.image) + singleReferenceUpload.pendingCount());
+    add('reference_images', (selected.reference_images?.length || 0) + multiReferenceUpload.pendingCount());
+    for (const { role, upload } of auxiliary) {
+      const control = refControls.get(role + 'Asset');
+      if (control && !control.disabled) add(role, Number(!!selected[role]) + upload.pendingCount());
+    }
+    return { operation: currentOperationName === 'image_edit' || roles.mask || roles.markup ? 'image_edit'
+      : roles.image || roles.reference_images ? 'image_to_image' : 'text_to_image', roles };
+  }
+
+  function hasReferenceError() {
+    return singleReferenceUpload.hasSelectionError() || multiReferenceUpload.hasSelectionError()
+      || auxiliary.some(({role, upload}) => {
+        const control = refControls.get(role + 'Asset');
+        return control && !control.disabled && upload.hasSelectionError();
+      });
+  }
+  function hasReferences() {
+    return uploads.some(upload => upload.hasPendingFile() || upload.hasSelectionError())
+      || [...refControls.values()].some(control => selectedValues(control).length > 0);
   }
 
   async function prepare(isActive = () => true) {
@@ -432,6 +425,17 @@ export function createOperationControls({ target, referenceAssets = [], onOperat
       throw new ApiError(message, { safe: { code: 'image_reference_required', message } });
     }
     const active = auxiliary.filter(({ role }) => refControls.has(`${role}Asset`) && !refControls.get(`${role}Asset`).disabled);
+    for (const [key, upload] of [['image', singleReferenceUpload], ...active.map(({ role, upload }) => [role, upload])]) {
+      if (selected[key] && upload.hasPendingFile()) {
+        throw new ApiError(t('generateImage.singleReferenceConflict'));
+      }
+    }
+    const spec = imageReferenceSpecs(currentModel, currentReferenceOperation)[0];
+    const count = (selected.image ? 1 : 0) + singleReferenceUpload.pendingCount()
+      + (selected.reference_images?.length || 0) + multiReferenceUpload.pendingCount();
+    if (spec && count > refLimit(spec)) {
+      throw new ApiError(t('generateImage.uploadTooMany').replace('{count}', String(refLimit(spec))));
+    }
     const hasAux = role => Boolean(selected[role] || active.find(item => item.role === role)?.upload.hasPendingFile());
     if (hasAux('markup')) {
       const errorKey = selected.output_format === 'gif' ? 'image_markup_static'
@@ -464,8 +468,8 @@ export function createOperationControls({ target, referenceAssets = [], onOperat
     uploads.forEach(upload => upload.dispose());
   }
 
-  return { clear: clearControls, model, prepare, sync, values, dispose,
-    suspend: () => uploads.forEach(upload => upload.suspend()),
+  return { clear: clearControls, model, prepare, sync, values, referenceContext, hasReferences, hasReferenceError, dispose,
+    suspend: () => { pickers.forEach(p => p.close()); uploads.forEach(upload => upload.suspend()); },
     resume: () => uploads.forEach(upload => upload.resume()),
   };
 }

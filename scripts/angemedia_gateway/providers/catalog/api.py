@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from typing import Any
+from .immutability import to_plain
 from .policy import policy_api_response
 from ...video_models import agnes_video_profile
 
@@ -25,7 +26,7 @@ def catalog_api_response(catalog: ProviderCatalog) -> dict[str, Any]:
     return {
         "object": "provider_catalog",
         "providers": [_provider_entry(item, catalog) for item in catalog.providers],
-        "models": [_model_entry(item) for item in catalog.models],
+        "models": [model_api_response(item) for item in catalog.models],
     }
 
 
@@ -55,7 +56,8 @@ def _provider_entry(provider: ProviderCatalogEntry, catalog: ProviderCatalog) ->
     }
 
 
-def _model_entry(model: ModelCatalogEntry) -> dict[str, Any]:
+def model_api_response(model: ModelCatalogEntry) -> dict[str, Any]:
+    """Project one static catalog model, shared by Studio and assistant reads."""
     profile = agnes_video_profile(model.provider_model) if model.provider == "agnes_video" else None
     return {
         "id": model.id,
@@ -68,11 +70,11 @@ def _model_entry(model: ModelCatalogEntry) -> dict[str, Any]:
         "selectable": model.selectable,
         "default_chain_order": model.default_chain_order,
         "capabilities": dict(model.capabilities),
-        "params": dict(model.params),
+        "params": to_plain(model.params),
         "param_specs": {key: _param_spec(value) for key, value in model.param_specs.items()},
         "size_presets": list(model.size_presets),
         "size": _size_spec(model.size),
-        "ref_inputs": dict(model.ref_inputs),
+        "ref_inputs": to_plain(model.ref_inputs),
         "video_contract": profile.api_contract() if profile else None,
         "ref_input_spec": _ref_input_spec(model.ref_input_spec),
         "operations": {key: _operation_spec(value) for key, value in model.operations.items()},
@@ -85,10 +87,10 @@ def _model_entry(model: ModelCatalogEntry) -> dict[str, Any]:
 def _param_spec(spec: ParamSpec) -> dict[str, Any]:
     return {
         "kind": spec.kind,
-        "default": spec.default,
+        "default": to_plain(spec.default),
         "min": spec.min,
         "max": spec.max,
-        "enum_values": list(spec.enum_values),
+        "enum_values": to_plain(spec.enum_values),
     }
 
 
@@ -130,10 +132,10 @@ def _operation_param_spec(spec: OperationParamSpec) -> dict[str, Any]:
         "required": spec.required,
         "provider_field": spec.provider_field,
         "evidence": spec.evidence,
-        "default": spec.default,
+        "default": to_plain(spec.default),
         "min": spec.min,
         "max": spec.max,
-        "enum_values": list(spec.enum_values),
+        "enum_values": to_plain(spec.enum_values),
         "mode": spec.mode,
         "presets": [_operation_preset(item) for item in spec.presets],
         "allow_with_size": spec.allow_with_size,

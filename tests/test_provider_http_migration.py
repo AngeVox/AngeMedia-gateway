@@ -143,9 +143,18 @@ class ProviderHttpFoundationMigrationTest(unittest.TestCase):
         import asyncio
         import base64
 
-        png_a = b"\x89PNG\r\n\x1a\nreference-a"
-        png_b = b"\x89PNG\r\n\x1a\nreference-b"
-        mask = b"\x89PNG\r\n\x1a\nmask"
+        from io import BytesIO
+        from PIL import Image
+
+        def png(mode, color):
+            out = BytesIO()
+            Image.new(mode, (2, 2), color).save(out, format="PNG")
+            return out.getvalue()
+
+        # Real PNG bytes, with distinct image and mask pixels, not fake signatures.
+        png_a = png("RGB", (255, 0, 0))
+        png_b = png("RGB", (0, 255, 0))
+        mask = png("RGBA", (0, 0, 0, 0))
         data_url = lambda value: "data:image/png;base64," + base64.b64encode(value).decode("ascii")
         fake = FakeAsyncClient(post=_response(200, json_data={"data": [{"b64_json": "U0VFRA=="}]}))
 
@@ -564,10 +573,11 @@ class ProviderHttpFoundationMigrationTest(unittest.TestCase):
         asyncio.run(network_case())
 
     def test_siliconflow_qwen_edit_maps_three_references_without_image_size(self) -> None:
+        # Distinct references verify exact order, not just count.
         data_urls = [
+            "https://example.test/one.png",
             "data:image/png;base64,iVBORw0KGgo=",
-            "data:image/png;base64,iVBORw0KGgo=",
-            "data:image/png;base64,iVBORw0KGgo=",
+            "https://example.test/three.png",
         ]
         req = ImageRequest(
             prompt="combine",
@@ -586,11 +596,9 @@ class ProviderHttpFoundationMigrationTest(unittest.TestCase):
             "num_inference_steps": 30,
             "negative_prompt": "blur",
             "seed": 42,
-            "image": data_urls[0],
-            "image2": data_urls[1],
-            "image3": data_urls[2],
+            "images": [{"url": ref} for ref in data_urls],
         })
-        for forbidden in ("image_size", "batch_size", "guidance_scale"):
+        for forbidden in ("image_size", "batch_size", "guidance_scale", "image", "image2", "image3"):
             self.assertNotIn(forbidden, payload)
 
     def test_siliconflow_qwen_edit_rejects_more_than_three_references(self) -> None:
@@ -960,6 +968,29 @@ class ProviderHttpFoundationMigrationTest(unittest.TestCase):
         self.assertNotIn("tags", payload)
         self.assertEqual(payload["extra_body"]["image"], [data_url, data_url])
         self.assertEqual(payload["extra_body"]["response_format"], "url")
+
+    def test_agnes_accepts_standard_and_legacy_reference_fields_in_order(self) -> None:
+        from angemedia_gateway.providers.catalog.validation import validate_image_operation_request
+        from angemedia_gateway.providers.image.agnes import build_agnes_image_payload
+
+        refs = [f"https://example.test/ref-{index}.png" for index in range(5)]
+        for version in ("2.0", "2.1", "2.5"):
+            target = RouteTarget("agnes_image", f"agnes-image-{version}-flash")
+            for values in (
+                {"image": refs[0], "reference_images": refs[1:3], "images": refs[3:4]},
+                {"reference_images": refs[:4]},
+                {"images": refs[:4]},
+            ):
+                with self.subTest(model=target.model, values=values):
+                    req = ImageRequest(prompt="combine", **values)
+                    validate_image_operation_request(req, [target])
+                    payload = build_agnes_image_payload(req, target)
+                    self.assertEqual(payload["extra_body"]["image"], refs[:4])
+            req = ImageRequest(prompt="a scene")
+            validate_image_operation_request(req, [target])
+            self.assertNotIn("image", build_agnes_image_payload(req, target)["extra_body"])
+            with self.assertRaises(CatalogOperationValidationError):
+                validate_image_operation_request(ImageRequest(prompt="combine", reference_images=refs), [target])
 
     def test_agnes_21_named_size_ratio_and_image_base64_follow_current_api(self) -> None:
         fake = FakeAsyncClient(post=_response(200, json_data={"data": [{"b64_json": "AAAA"}]}))

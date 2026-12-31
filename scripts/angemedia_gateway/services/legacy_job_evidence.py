@@ -147,7 +147,8 @@ def collect_legacy_job_evidence(conn, job_id):
             raise LegacyReviewError('job_not_reviewable')
         related = _related_facts(conn, job_id)
         if job['kind'] == 'video' and job['external_task_id']:
-            task = conn.execute('SELECT status FROM video_tasks WHERE task_id=?', (job['external_task_id'],)).fetchone()
+            task = conn.execute('SELECT status FROM video_tasks WHERE task_id=? AND ambiguous=0 '
+                                'AND owner_job_id=?', (job['external_task_id'],job_id)).fetchone()
             related['video_task_status'] = task['status'] if task else None
         digest = submission_intent_hash({'version': 1, 'job': job, 'related': related})
         status = _recorded_rejection(job, related)

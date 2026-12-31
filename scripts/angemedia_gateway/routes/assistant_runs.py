@@ -9,9 +9,12 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from ..assistant_diagnostic_scope import DiagnosticApproval
+from ..assistant_model_selection import ModelSelection
 from ..assistant_runtime_contract import TERMINAL_RUN_STATUSES
 from ..services.assistant_event_stream import event_cursor, run_event_stream
 from ..services.assistant_run_service import AssistantRunService
+from ..services.assistant_web_search import search_config, validate_public_query, MAX_QUERY_CHARS
 from .admin_access import AdminSessionAccess
 from .assistant_run_http import require_run_service, run_result
 
@@ -23,6 +26,9 @@ class RunCreate(BaseModel):
     request_key: str = Field(min_length=32, max_length=36)
     message: str = Field(min_length=1, max_length=8000)
     language: Literal['zh', 'en'] | None = None
+    web_search_query: str | None = Field(default=None, max_length=MAX_QUERY_CHARS)
+    diagnostic_approval: DiagnosticApproval | None = None
+    model_selection: ModelSelection | None = None
 
     @field_validator("request_key")
     @classmethod
@@ -50,9 +56,24 @@ async def runtime_status(access: AdminSessionAccess, service: Service):
     return await service.availability()
 
 
+@router.get("/web-search/status")
+async def web_search_status(access: AdminSessionAccess, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return {"enabled": search_config() is not None}
+
+
 @router.post("/conversations/{session_id}/runs")
 async def submit_run(session_id: str, payload: RunCreate, access: AdminSessionAccess, service: Service, response: Response):
-    result = await run_result(service.submit(session_id, payload.request_key, payload.message, access=access, language=payload.language))
+    if sum(value is not None for value in (payload.web_search_query, payload.diagnostic_approval, payload.model_selection)) > 1:
+        raise HTTPException(status_code=422, detail={"code": "conflicting_external_scopes"})
+    if payload.web_search_query is not None:
+        try:
+            validate_public_query(payload.web_search_query)
+        except ValueError:
+            raise HTTPException(status_code=422, detail={"code": "invalid_public_search_query"}) from None
+    result = await run_result(service.submit(session_id, payload.request_key, payload.message, access=access,
+                                            language=payload.language, web_search_query=payload.web_search_query,
+                                            diagnostic_approval=payload.diagnostic_approval, model_selection=payload.model_selection))
     response.status_code = 202 if result["created"] else 200
     return result
 

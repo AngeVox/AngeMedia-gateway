@@ -5,7 +5,8 @@ import { button } from '../../components/buttons.js';
 import { badge, statusBadge } from '../../components/badges.js';
 import { el, mount } from '../../components/dom.js';
 import { field, input, select } from '../../components/forms.js';
-import { confirmModal, doubleConfirmModal } from '../../components/modal.js?v=web-studio-2j';
+import { confirmModal } from '../../components/modal.js?v=web-studio-2j';
+import { recordCleanupModal } from '../../components/record-cleanup.js';
 import { clampPage, paginationBar } from '../../components/pagination.js';
 import { pageHeader, panel, metricCard } from '../../components/page.js';
 import { emptyState, errorState, loadingState } from '../../components/states.js';
@@ -156,6 +157,7 @@ function canRefreshVideoJob(job) {
 function refreshMessage(data) {
   const keyByStatus = {
     completed: 'jobs.refreshCompleted',
+    output_pending: 'jobs.refreshOutputPending',
     download_pending: 'jobs.refreshDownloadPending',
     failed: 'jobs.refreshFailed',
     throttled: 'jobs.refreshThrottled',
@@ -404,23 +406,10 @@ function renderJobs(content, reload, scope) {
   };
   const cleanableJobs = visibleJobs.filter((job) => ['succeeded', 'failed', 'canceled'].includes(job.status));
   const queuedJobs = visibleJobs.filter((job) => job.status === 'queued');
-  const cleanupCurrentPage = () => doubleConfirmModal({
-    title: t('jobs.cleanupTitle'),
-    message: t('jobs.cleanupMessage'),
-    secondMessage: t('jobs.cleanupSecondMessage'),
-    confirmText: t('jobs.cleanupConfirmText'),
-    confirmLabel: t('jobs.cleanupAction'),
-    cancelLabel: t('common.cancel'),
-    danger: true,
-    onConfirm: async ({ isActive }) => {
-      await api.post('/admin/jobs/cleanup', {
-        job_ids: cleanableJobs.map((job) => job.id).filter(Boolean),
-        statuses: ['succeeded', 'failed', 'canceled'],
-        limit: cleanableJobs.length || 1,
-        confirm: t('jobs.cleanupConfirmText'),
-      });
-      if (isActive()) await reload();
-    },
+  const cleanableIds = cleanableJobs.map((job) => job.id).filter(Boolean);
+  const cleanupCurrentPage = () => recordCleanupModal({
+    kind: 'jobs', selection: { job_ids: cleanableIds },
+    onDone: async (_result, isActive) => { if (isActive()) await reload(); },
   });
   const requeueStale = () => confirmModal({
     title: t('jobs.requeueStaleTitle'),
@@ -454,7 +443,7 @@ function renderJobs(content, reload, scope) {
         el('details', { class: 'list-disclosure jobs-record-management' },
           el('summary', {}, t('jobs.recordManagement')),
           el('div', { class: 'action-row' },
-            button(t('jobs.cleanupAction'), { size: 'sm', variant: 'danger', onClick: cleanupCurrentPage, disabled: !cleanableJobs.length }),
+            button(t('jobs.cleanupAction'), { size: 'sm', variant: 'danger', onClick: cleanupCurrentPage, disabled: !cleanableIds.length }),
             button(t('jobs.requeueStaleAction'), { size: 'sm', onClick: requeueStale, disabled: !queuedJobs.length }),
             button(t('jobs.hideCurrentPage'), { size: 'sm', onClick: hideCurrentPage, disabled: !state.jobs.length }),
             button(t('jobs.restoreHidden'), { size: 'sm', onClick: restoreHidden }),

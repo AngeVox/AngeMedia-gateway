@@ -1,6 +1,6 @@
 [common]
-desc="<p>AngeMedia 将多个图片与视频生成 Provider 统一接入 NAS 本地网关。你可以通过 Web Studio 生成媒体、管理任务与结果，也可以让 AI Agent、自动化脚本和第三方工具通过 OpenAI-compatible API 或 Gateway API Key 调用网关。AngeMedia 不运行本地模型，主要负责 Provider 接入、任务队列、结果保存和统一管理。</p><p>各 Provider 的可用性、额度、调用限制与计费规则以对应服务当前政策为准；应用不要求本地 GPU。</p><p><a href="https://www.777196.xyz/posts/ai-agent-image-proxy-gateway-prompt-routing" target="_blank">查看 Provider API Key 申请与接入指南</a></p>"
-changelog="v0.2.15：精简图片和视频创作页面，补回魔搭文生图选项，并在 Agnes 视频队列已满时明确提示本次未受理。"
+desc="<p>在 NAS 上写提示词、选参考图，生成图片或视频，再从工作台查看进度和下载作品。模型运行在你连接的服务商，无需本地显卡。安装后，请在“渠道”填写自己的 API 密钥。开放型号、额度和费用由渠道账号决定。</p><p><a href='https://blog.angehub.com/posts/ai-agent-image-proxy-gateway-prompt-routing'>渠道密钥与接入指南</a></p>"
+changelog="v0.2.16：新增新版和经典工作台布局，可按原文件名找参考图。小助手先起草方案，经确认后才生成。升级后请重新检查渠道连接；使用管理员 Cookie 的旧 SDK 需带会话标记。回退时请恢复升级前的完整备份。"
 
 [install]
 stepTitle="基础配置"
@@ -20,16 +20,16 @@ adminPasswordLenMsg="密码长度必须为 8 到 128 个字符"
 gatewayKeyLabel="自动生成 Gateway API Key"
 
 [config]
-description="更新 Web Studio 端口，并可重置管理员账号和密码。队列后端和 Provider 配置保持不变。"
+description="保存配置时会同时重置管理员账号和密码，并使已有登录会话失效，即使只修改端口也是如此。队列后端和 Provider 配置保持不变。"
 adminDescription="此处是管理员凭据灾备入口。保存后会更新账号和密码、撤销旧会话，并在修改前备份数据库。"
 
 [upgrade]
 description="升级会保留现有 Web Studio 端口、队列后端、管理员凭据和 Provider 配置；已有 Redis/Celery 部署不会被自动切换。"
-adminDescription="升级前请停写并备份数据库、配置和素材。应用启动时更新数据库结构，保留管理员账号、密码和网关密钥。"
+adminDescription="升级前请停写并备份数据库、配置和素材（包括共享目录）。应用启动时更新数据库结构，保留管理员账号、密码和网关密钥。升级后请重新检查渠道连接；如需回退，请用升级前的完整备份恢复旧版。"
 
 [uninstall]
 stepTitle="确认卸载"
-helpText="请选择是否保留 AngeMedia 数据。默认保留数据库、生成媒体、上传媒体和日志。"
+helpText="默认不由本应用删除数据。选择删除会清除套件数据目录内的数据库、生成及上传素材、日志、运行文件和 Python 虚拟环境。本应用不主动清理其他共享目录或配置目录；系统应用管理器可能另有处理规则。请先备份，卸载后核对所需数据。"
 label="数据处理"
-option1Label="保留应用数据"
-option2Label="永久删除应用数据"
+option1Label="保留应用数据（本应用不主动删除）"
+option2Label="永久删除套件数据目录内的应用数据"

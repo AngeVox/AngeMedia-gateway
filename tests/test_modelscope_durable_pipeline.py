@@ -21,15 +21,17 @@ from angemedia_gateway.db.connection import db_connect, db_transaction
 from angemedia_gateway.db.migrations import run_migrations
 from angemedia_gateway.media_execution_scope import MediaExecutionRejected
 from angemedia_gateway.providers.base import RouteTarget
-from angemedia_gateway.providers.errors import BackendUnavailable, ProviderError
+from angemedia_gateway.providers.errors import BackendUnavailable, ProviderError, RateLimited
 from angemedia_gateway.providers.image.modelscope import ModelScopeProvider
 from angemedia_gateway.repositories.assets import list_assets
+from angemedia_gateway.repositories.generations import get_generation_by_job_id
 from angemedia_gateway.repositories.image_task_receipts import accepted_image_task, image_task_receipts
 from angemedia_gateway.repositories.jobs import get_job
 from angemedia_gateway.repositories.provider_runtime_config import update_provider_runtime_config
 from angemedia_gateway.repositories.provider_transport_config import update_provider_transport_config
 from angemedia_gateway.schemas import ImageRequest
 from angemedia_gateway.services.image_execution import ImageExecutionPlan, ImageExecutionService
+from angemedia_gateway.services.image_dispatch import ImageDispatchFailure
 from angemedia_gateway.services.image_job_admission import ImageJobAdmissionService
 from angemedia_gateway.services.image_job_worker import ImageJobWorker
 from angemedia_gateway.services.job_control import regeneration_control
@@ -155,9 +157,22 @@ class ModelScopeDurablePipelineTest(ActionWorkerFixture,unittest.TestCase):
     def test_direct_job_uses_the_same_source_guard_without_assistant_grant(self):
         job=ImageJobAdmissionService().submit(ImageRequest(prompt='小屋',model='qwen')).job
         provider,download,calls=self.clients()
+        started = datetime.now(timezone.utc) - timedelta(seconds=25)
         with self.patches(provider,download):
-            for _ in range(3):self.step(job)
-        self.assertEqual(get_job(job['id'])['status'],'succeeded');self.assertEqual(len(calls),3)
+            with patch('angemedia_gateway.services.image_async_worker.now_iso', return_value=started.isoformat()):
+                self.step(job)
+            self.step(job)
+        # A new process imports the result; its timer must include the earlier stages.
+        self.assertEqual(self.spawn(job,'normal').exitcode,0)
+        completed = get_job(job['id'])
+        self.assertEqual(completed['status'],'succeeded')
+        self.assertEqual([r['method'] for r in calls], ['POST','GET'])
+        self.assertEqual(self.call_counts(), {'POST':0,'POLL':0,'DOWNLOAD':1})
+        duration = completed['duration_ms']
+        self.assertGreaterEqual(duration, 25_000)
+        self.assertLessEqual(duration, (datetime.now(timezone.utc) - started).total_seconds() * 1000)
+        self.assertEqual(get_generation_by_job_id(job['id'])['duration_ms'], duration)
+        self.assertEqual([a['duration_ms'] for a in list_assets(job_id=job['id'])], [duration])
 
     def test_mismatched_poll_identity_preserves_receipt_and_never_imports_or_resubmits(self):
         job=self.action_job()
@@ -188,17 +203,26 @@ class ModelScopeDurablePipelineTest(ActionWorkerFixture,unittest.TestCase):
                 self.assertTrue(caught.exception.request_committed);next_call.assert_not_awaited();self.assertEqual(len(calls),1)
 
     def test_sync_accepted_poll_or_download_failure_cannot_trigger_another_generation(self):
-        for index,responses in enumerate(([{'task_id':'task-1'},httpx.Response(429)], [{'task_id':'task-1'},{'task_status':'SUCCEED','output_images':[REMOTE_URL]},httpx.Response(500)])):
-            provider,download,calls=self.clients(responses)
-            next_call=AsyncMock();executor=ImageExecutionService(providers={'modelscope':ModelScopeProvider(),'next':SimpleNamespace(generate=next_call)},provider_enabled_func=lambda _:True)
-            plan=ImageExecutionPlan(mode='builtin',routes=(('modelscope','Qwen/Qwen-Image-2512'),('next','next')))
-            with patch.object(C,'POLL_INTERVAL',0),self.patches(provider,download):
-                if index==0:
-                    with self.assertRaises(ProviderError):asyncio.run(executor.execute(ImageRequest(prompt='小屋'),plan))
-                else:
-                    result=asyncio.run(executor.execute(ImageRequest(prompt='小屋'),plan))
-                    self.assertFalse(result.result['data'][0]['localized'])
-            next_call.assert_not_awaited();self.assertEqual(sum(r['method']=='POST' for r in calls),1)
+        cases=(
+            ([{'task_id':'task-1'},httpx.Response(429)],'image_provider_result_unresolved',['POST','GET']),
+            ([{'task_id':'task-1'},{'task_status':'SUCCEED','output_images':[REMOTE_URL]},httpx.Response(500)],
+             'image_delivery_failed',['POST','GET','GET']),
+        )
+        for responses,code,methods in cases:
+            with self.subTest(code=code):
+                provider,download,calls=self.clients(responses)
+                next_call=AsyncMock();executor=ImageExecutionService(providers={'modelscope':ModelScopeProvider(),'next':SimpleNamespace(generate=next_call)},provider_enabled_func=lambda _:True)
+                plan=ImageExecutionPlan(mode='builtin',routes=(('modelscope','Qwen/Qwen-Image-2512'),('next','next')))
+                with patch.object(C,'POLL_INTERVAL',0),self.patches(provider,download):
+                    with self.assertRaises(ImageDispatchFailure) as caught:
+                        asyncio.run(executor.execute(ImageRequest(prompt='小屋'),plan))
+                self.assertEqual(caught.exception.code,code)
+                self.assertEqual(caught.exception.provider,'modelscope')
+                self.assertTrue(caught.exception.request_committed)
+                self.assertFalse(caught.exception.retryable)
+                next_call.assert_not_awaited()
+                self.assertEqual([r['method'] for r in calls],methods)
+
 
     def test_explicit_rejection_allows_next_approved_model_and_keeps_both_receipts(self):
         for provider in ('siliconflow','agnes_image','bytedance','pollinations','openai_image'):update_provider_runtime_config(provider,enabled=False)
@@ -252,11 +276,20 @@ class ModelScopeDurablePipelineTest(ActionWorkerFixture,unittest.TestCase):
     def test_unrelated_provider_key_change_does_not_block_selected_followup(self):
         for name in ('agnes_image','bytedance','pollinations','openai_image'):update_provider_runtime_config(name,enabled=False)
         job=self.job(self.propose(request={'prompt':'山谷'}))
-        async def reject(*args):raise BackendUnavailable('fixture rejected')
-        self.runtime,self.worker=_runtime({'siliconflow':SimpleNamespace(generate=reject),'modelscope':ModelScopeProvider()})
+        rejection=AsyncMock(side_effect=RateLimited('fixture explicit rejection'))
+        self.runtime,self.worker=_runtime({'siliconflow':SimpleNamespace(generate=rejection),'modelscope':ModelScopeProvider()})
         provider,download,calls=self.clients()
-        with self.patches(provider,download):self.step(job);update_provider_runtime_config('siliconflow',api_key='fixture-other-key');self.step(job);self.step(job)
-        self.assertEqual(get_job(job['id'])['status'],'succeeded');self.assertEqual(len(calls),3)
+        with self.patches(provider,download):
+            self.step(job)
+            accepted=accepted_image_task(job['id'])
+            self.assertEqual(accepted['task_id'],'image-task-1')
+            self.assertEqual(get_job(job['id'])['stage'],'image_poll')
+            update_provider_runtime_config('siliconflow',api_key='fixture-other-key')
+            self.step(job);self.step(job)
+        self.assertEqual(get_job(job['id'])['status'],'succeeded')
+        self.assertEqual([r['method'] for r in calls],['POST','GET','GET'])
+        rejection.assert_awaited_once()
+        self.assertEqual(accepted_image_task(job['id'])['task_id'],accepted['task_id'])
 
     def test_payload_tampering_before_followup_stops_http(self):
         job=self.action_job();provider,download,calls=self.clients()
@@ -417,7 +450,7 @@ class ModelScopeDurablePipelineTest(ActionWorkerFixture,unittest.TestCase):
         source=Path(__file__).resolve().parents[1]/'app/www/assets/studio'
         studio=self.temp/'js-contract';(studio/'lib').mkdir(parents=True)
         (studio/'package.json').write_text('{"type":"module"}',encoding='utf-8')
-        for name in ('i18n.js','lib/format.js','lib/job-display.js','lib/assistant-media-presentation.js'):
+        for name in ('i18n.js','lib/format.js','lib/job-display.js', 'lib/image-diagnostic.js','lib/assistant-media-presentation.js'):
             shutil.copyfile(source/name,studio/name)
         script=f"""
         import assert from 'node:assert/strict';

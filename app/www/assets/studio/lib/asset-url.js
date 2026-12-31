@@ -38,6 +38,9 @@ export function assetDisplayName(asset) {
 export function buildAssetDownloadName(asset) {
   const ext = extensionFromName(asset?.filename || asset?.url_path, isVideoAsset(asset) ? '.mp4' : '.png');
   const kind = isVideoAsset(asset) ? 'video' : 'image';
-  const title = safeFilenamePart(asset?.display_name || asset?.prompt || `${kind}-${shortId(asset?.id, 8)}`, kind);
+  const label = asset?.display_name;
+  const stem = asset?.source === 'upload' && label?.toLowerCase().endsWith(ext)
+    ? label.slice(0, -ext.length) : label;
+  const title = safeFilenamePart(stem || asset?.prompt || `${kind}-${shortId(asset?.id, 8)}`, kind);
   return `angemedia-${title}${ext}`;
 }

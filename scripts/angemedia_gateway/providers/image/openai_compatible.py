@@ -7,6 +7,7 @@ import binascii
 from typing import Any
 
 from ...image_markup import validate_image_markup
+from ...image_mask import ImageMaskError, native_openai_mask_supported, validate_openai_image_mask
 from ...reference_images import (
     collect_image_reference_values,
     is_safe_image_data_url,
@@ -163,7 +164,13 @@ class OpenAICompatibleImageProvider:
             files = [("image[]", openai_image_file_part(reference, index))
                      for index, reference in enumerate(references, start=1)]
             if req.mask:
-                files.append(("mask", openai_image_file_part(req.mask, 1, prefix="mask")))
+                mask_file = openai_image_file_part(req.mask, 1, prefix="mask")
+                if native_openai_mask_supported(self.name, target.model):
+                    try:
+                        validate_openai_image_mask(files[0][1][1], mask_file[1])
+                    except ImageMaskError as exc:
+                        raise BackendUnavailable(str(exc), error_category="validation") from exc
+                files.append(("mask", mask_file))
         if target.model in _GPT_IMAGE_26_MODELS:
             for role, (_, _, mime) in files:
                 if mime == "image/gif" or (role == "mask" and mime != "image/png"):

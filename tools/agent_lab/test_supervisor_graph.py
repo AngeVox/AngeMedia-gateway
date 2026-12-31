@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 from typing import TypedDict
@@ -19,7 +20,7 @@ from angemedia_gateway.assistant_checkpoints import open_run_checkpoints
 from angemedia_gateway.assistant_execution import RunResult
 from angemedia_gateway.db.schema import init_db
 from angemedia_gateway.repositories.assistant_runtime import AssistantRunRepository
-from angemedia_gateway.repositories.assistant_sessions import create_assistant_session
+from angemedia_gateway.repositories.assistant_sessions import create_assistant_session, list_assistant_messages
 from angemedia_gateway.services.assistant_run_supervisor import AssistantRunSupervisor
 from langgraph.graph import END, START, StateGraph
 
@@ -151,9 +152,16 @@ class SupervisorGraphTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_deadline_waits_for_checkpoint_commit_then_persists_timeout(self):
         entered, release = asyncio.Event(), asyncio.Event()
+        renewing = threading.Event()
         session = uuid4().hex
         create_assistant_session(session, "提交超时")
-        run_id = self.repo.admit(session, uuid4().hex, {}, timeout_ms=80).run["id"]
+        run_id = self.repo.admit(session, uuid4().hex, {}, timeout_ms=10000).run["id"]
+        original_renew = self.repo.renew
+
+        def watch_renew(*args, **kwargs):
+            if entered.is_set():
+                renewing.set()
+            return original_renew(*args, **kwargs)
 
         async def runner(context):
             async with open_run_checkpoints(self.repo.db_path, self.checkpoints, context.lease, clock=self.repo.clock) as saver:
@@ -170,18 +178,24 @@ class SupervisorGraphTest(unittest.IsolatedAsyncioTestCase):
             return RunResult(answer="过时结果不能发布")
 
         supervisor = AssistantRunSupervisor(self.repo, runner, lease_ms=300, heartbeat_ms=100)
-        task = asyncio.create_task(supervisor.execute(run_id))
-        try:
-            await asyncio.wait_for(entered.wait(), 5)
-            await asyncio.sleep(0.12)
-            self.assertFalse(task.done())
-            release.set()
-            result = await asyncio.wait_for(task, 5)
-            self.assertEqual(result["status"], "timed_out")
-            self.assertEqual(result["output_json"], "{}")
-        finally:
-            release.set()
-            await supervisor.aclose()
+        with patch.object(self.repo, "renew", watch_renew):
+            task = asyncio.create_task(supervisor.execute(run_id))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                self.assertTrue(await asyncio.to_thread(renewing.wait, 5))
+                # The checkpoint holds the authority DB lock; advance the clock
+                # only once both the checkpoint and heartbeat are in flight.
+                self.now = self.repo.get(run_id)["deadline_ms"]
+                self.assertFalse(task.done())
+                release.set()
+                result = await asyncio.wait_for(task, 5)
+                self.assertEqual(result["status"], "timed_out")
+                self.assertEqual(result["output_json"], "{}")
+                self.assertEqual(self.repo.get(run_id)["status"], "timed_out")
+                self.assertEqual(list_assistant_messages(session), [])
+            finally:
+                release.set()
+                await supervisor.aclose()
 
     async def test_independent_process_supervisors_do_not_execute_same_run_twice(self):
         ctx = multiprocessing.get_context("spawn")

@@ -1,7 +1,9 @@
-# Worker Offline Runbook
+# 执行服务离线 / Worker offline
 
-当 Diagnostics 显示 queue backend 可用，但任务没有 worker attempt、active jobs 持续积压时，考虑 worker/dispatcher 进程状态异常。先使用安全 Diagnostics 和 queue_status 判断 backend、healthy、dispatch errors 和状态计数，不要让 Assistant 直接重启服务。
+## 队列正常但是执行服务离线、任务越积越多怎么办？
 
-Celery 部署需要独立 worker 消费 broker 消息；其他 queue backend 可能采用不同执行方式，因此不要假定所有部署都必须存在 Celery worker。以 Diagnostics 报告的当前 backend 和进程模型为准。
+如果诊断页显示队列后端可用，但没有新的任务处理尝试，检查服务状态、投递错误和活跃任务数量。Redis/Celery 部署需要独立执行进程，而本地队列使用不同的执行方式，应以当前部署和诊断页面为准。恢复服务后继续处理原任务，不复制旧请求或重复发送生成。
 
-如果 worker 恢复后存在旧消息，依赖 Job/attempt 的幂等和恢复规则处理，不要手工复制原始消息或重放 Provider payload。
+## What if the worker is offline while queue health looks normal?
+
+Check service status, delivery errors and active job counts when there are no new worker attempts. Redis/Celery uses a separate worker; a local queue uses a different execution model. Follow the active deployment shown in Diagnostics. Resume existing jobs after recovery, rather than replaying raw requests or starting duplicates.

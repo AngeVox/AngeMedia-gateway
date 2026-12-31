@@ -12,14 +12,17 @@ from uuid import UUID, uuid4, uuid5
 
 from ..assistant_runtime_contract import (
     TERMINAL_RUN_STATUSES, UNLIMITED_CALLS, RunAdmission, RunLease,
-    RunBudgetExceeded, RunBusy, RunClosed, RunNotFound, RunRequestConflict, require_owned_run, require_run_owner,
+    RunBudgetExceeded, RunBusy, RunClosed, RunDeadlineReached, RunNotFound, RunRequestConflict, require_owned_run, require_run_owner,
 )
 from ..assistant_sanitizer import runtime_payload, sanitize_assistant_text
 from ..assistant_run_access import RunAccess, RunCursorInvalid, RunUnavailable, authorize_run_access, validate_event_cursor
+from ..assistant_search_projection import observation, public_search_observation
 from ..assistant_run_views import public_event, public_run
+from ..assistant_business_observation import PROPOSAL_EVENT, SCOPE_EVENT, answer_receipt, business_observations
 from ..db.connection import db_connect, db_transaction
 from ..helpers import now_iso
 from .. import config as C
+from .assistant_conversations import _history_messages
 from .assistant_sessions import add_assistant_message, require_active_session
 
 
@@ -50,10 +53,45 @@ def _revoke(conn, run_id: str) -> None:
     conn.execute("UPDATE assistant_session_leases SET fence=fence+1,run_id=NULL,owner_token=NULL,expires_ms=NULL WHERE run_id=?", (run_id,))
 
 
+def _search_fact(conn, run_id):
+    row = conn.execute(
+        "SELECT event_type,payload_json FROM assistant_run_events WHERE run_id=? AND event_type IN "
+        "('web_search_reserved','web_search_observed','web_search_blocked') ORDER BY sequence DESC LIMIT 1",
+        (run_id,),
+    ).fetchone()
+    if not row:
+        return None
+    if row[0] == "web_search_observed":
+        return public_search_observation(json.loads(row[1]))
+    return observation("already_reserved" if row[0] == "web_search_reserved" else "query_blocked")
+
+
 def _end(conn, run_id: str, status: str, output: str = "{}") -> None:
+    # Cancellation, timeout and backend failure may bypass the engine's final
+    # answer. Do not lose an observed or unresolved search when sealing that run.
+    if fact := _search_fact(conn, run_id):
+        data = json.loads(output)
+        if isinstance(data, dict):
+            output = runtime_payload({**data, "web_search": fact})
     conn.execute("UPDATE assistant_runs SET status=?,output_json=?,completed_at=? WHERE id=?", (status, output, now_iso(), run_id))
     _revoke(conn, run_id)
     _event(conn, run_id, status)
+
+
+def _interrupted_call(conn, run_id: str) -> str | None:
+    # Stock middleware dispatches each model call between these two durable events.
+    # A later tool step proves the graph has advanced past that model's response.
+    last = conn.execute(
+        "SELECT event_type FROM assistant_run_events WHERE run_id=? AND "
+        "event_type IN ('model_started','model_finished','tool_started','tool_finished') "
+        "ORDER BY sequence DESC LIMIT 1", (run_id,),
+    ).fetchone()
+    if last and last[0] == "model_started":
+        return "upstream_result_unknown"
+    if last and last[0] == "model_finished":
+        # Model finished precedes the graph checkpoint and atomic answer publication.
+        return "upstream_result_uncommitted"
+    return None
 
 
 class AssistantRunRepository:
@@ -159,12 +197,17 @@ class AssistantRunRepository:
             slot = conn.execute("SELECT * FROM assistant_session_leases WHERE session_id=?", (run["session_id"],)).fetchone()
             if slot["owner_token"] and slot["expires_ms"] > now:
                 raise RunBusy("会话已有执行持有者")
-            token, fence = uuid4().hex, slot["fence"]+1
-            conn.execute("UPDATE assistant_session_leases SET fence=?,run_id=?,owner_token=?,expires_ms=? WHERE session_id=?",
-                         (fence, run_id, token, min(now+lease_ms, run["deadline_ms"]), run["session_id"]))
-            conn.execute("UPDATE assistant_runs SET status='running',started_at=COALESCE(started_at,?) WHERE id=?", (now_iso(), run_id))
-            _event(conn, run_id, "started" if run["started_at"] is None else "resumed")
-            return RunLease(run_id, run["session_id"], fence, token)
+            error = _interrupted_call(conn, run_id) if run["status"] in {"running", "paused"} else None
+            if error is None:
+                token, fence = uuid4().hex, slot["fence"]+1
+                conn.execute("UPDATE assistant_session_leases SET fence=?,run_id=?,owner_token=?,expires_ms=? WHERE session_id=?",
+                             (fence, run_id, token, min(now+lease_ms, run["deadline_ms"]), run["session_id"]))
+                conn.execute("UPDATE assistant_runs SET status='running',started_at=COALESCE(started_at,?) WHERE id=?", (now_iso(), run_id))
+                _event(conn, run_id, "started" if run["started_at"] is None else "resumed")
+                return RunLease(run_id, run["session_id"], fence, token)
+            _end(conn, run_id, "failed", runtime_payload({"error_code": error}))
+        # Commit the terminal result and revoke the old token before notifying the caller.
+        raise RunClosed("外部调用已开始，不能安全重发")
 
     def require_execution(self, conn, lease: RunLease) -> dict[str, Any]:
         """调用方持有本库事务，用于将租约复核与业务写入合为一次原子提交。"""
@@ -208,6 +251,34 @@ class AssistantRunRepository:
         if exhausted:
             raise RunBudgetExceeded("运行调用预算已耗尽")
 
+    def reserve_web_search(self, lease: RunLease, query: str, blocked: bool = False) -> bool:
+        """One durable network reservation per run, including after recovery."""
+        with self.write_guard(lease) as (conn, run_state):
+            approved = json.loads(run_state["input_json"])
+            if not isinstance(approved, dict) or approved.get("web_search_query") != query:
+                return False
+            if _search_fact(conn, lease.run_id) is not None:
+                return False
+            _event(conn, lease.run_id, "web_search_blocked" if blocked else "web_search_reserved")
+            return not blocked
+
+    def reserve_diagnostic(self, lease: RunLease, tool: str, provider_id: str) -> bool:
+        """Single attempt per exact operator-approved tool and provider, including across recovery."""
+        from ..assistant_diagnostic_scope import diagnostic_scope
+        with self.write_guard(lease) as (conn, row):
+            scope = diagnostic_scope(json.loads(row["input_json"]))
+            if not scope or tool != scope.tool or provider_id != scope.provider_id:
+                return False
+            if conn.execute("SELECT 1 FROM assistant_run_events WHERE run_id=? AND event_type='diagnostic_reserved' LIMIT 1",
+                            (lease.run_id,)).fetchone():
+                return False
+            _event(conn, lease.run_id, "diagnostic_reserved", scope.model_dump())
+            return True
+
+    def web_search_observation(self, lease: RunLease) -> dict | None:
+        with self.write_guard(lease) as (conn, _run_state):
+            return _search_fact(conn, lease.run_id)
+
     @staticmethod
     def _message(conn, lease: RunLease, role: str, content: str) -> dict[str, Any]:
         if role not in {"user", "assistant"}:
@@ -236,29 +307,59 @@ class AssistantRunRepository:
         current = uuid5(UUID(lease.run_id), "user").hex
         with self.write_guard(lease) as (conn, _run_state):
             rows = conn.execute(
-                "SELECT role,content FROM assistant_messages WHERE session_id=? AND id<>? "
+                "SELECT id,role,content FROM assistant_messages WHERE session_id=? AND id<>? "
                 "ORDER BY created_at DESC,rowid DESC LIMIT 24", (lease.session_id, current),
             ).fetchall()
-        return [dict(row) for row in reversed(rows)]
+            return _history_messages(conn, lease.session_id, rows, for_model=True)
 
     def append_event(self, lease: RunLease, event_type: str, payload: Any = None) -> None:
         if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", event_type) or event_type in {
-            *TERMINAL_RUN_STATUSES, "admitted", "started", "resumed", "paused", "message_published", "call_reserved"
+            *TERMINAL_RUN_STATUSES, "admitted", "started", "resumed", "paused", "message_published", "call_reserved", "web_search_reserved", "web_search_blocked", "diagnostic_reserved", PROPOSAL_EVENT, SCOPE_EVENT
         }:
             raise ValueError("事件类型非法或属于运行控制保留类型")
         encoded = runtime_payload({} if payload is None else payload)
         with self.write_guard(lease) as (conn, _run_state):
             _event(conn, lease.run_id, event_type, json.loads(encoded))
 
+    def record_business_scope(self, lease: RunLease, scope: str) -> None:
+        if scope not in {"search_only", "read_or_propose"}:
+            raise ValueError("invalid business scope")
+        with self.write_guard(lease) as (conn, _):
+            if conn.execute("SELECT 1 FROM assistant_run_events WHERE run_id=? AND event_type=? LIMIT 1",
+                            (lease.run_id, SCOPE_EVENT)).fetchone():
+                return
+            # Never invent complete receipts for in-flight runs upgraded from a
+            # version before atomic proposal events were recorded.
+            prior_tool = conn.execute("SELECT 1 FROM assistant_run_events WHERE run_id=? AND event_type='tool_started' LIMIT 1",
+                                      (lease.run_id,)).fetchone()
+            _event(conn, lease.run_id, SCOPE_EVENT, {"scope": scope, "complete": prior_tool is None})
+
+    def record_proposal_commit(self, conn, lease: RunLease, action_id: str, version: int) -> None:
+        """Called inside the *same* authorized action revision transaction."""
+        if not conn.in_transaction:
+            raise ValueError("proposal receipt requires the revision transaction")
+        self.require_execution(conn, lease)
+        if not conn.execute(
+            "SELECT 1 FROM assistant_actions a JOIN assistant_action_revisions r ON r.action_id=a.id "
+            "WHERE a.id=? AND a.origin_session_id=? AND r.version=?", (action_id, lease.session_id, version),
+        ).fetchone():
+            raise ValueError("proposal revision does not belong to the run")
+        _event(conn, lease.run_id, PROPOSAL_EVENT, {"action_id": action_id, "version": version})
+
     def finish(self, lease: RunLease, *, status: str = "succeeded", output: Any = None, answer: str | None = None) -> dict[str, Any]:
         if status not in {"succeeded", "failed", "refused"}:
             raise ValueError("完成状态不受支持")
         encoded = runtime_payload({} if output is None else output)
-        with self.write_guard(lease) as (conn, _run_state):
+        with self.write_guard(lease) as (conn, run):
             if answer is not None:
                 self._message(conn, lease, "assistant", answer)
             _end(conn, lease.run_id, status, encoded)
-            return _run(conn, lease.run_id)
+            result = _run(conn, lease.run_id)
+            # If work inside the final transaction crossed the deadline, roll back
+            # the answer and terminal write; the supervisor will persist owned timeout.
+            if lease.deadline_reached(self.clock(), run["deadline_ms"]):
+                raise RunDeadlineReached("运行总体时限已到达")
+            return result
 
     def cancel(self, run_id: str, *, access: RunAccess | None = None) -> dict[str, Any]:
         with db_transaction(immediate=True, path=self.db_path) as conn:
@@ -287,7 +388,12 @@ class AssistantRunRepository:
                                   (uuid5(UUID(run_id), "assistant").hex, run["session_id"])).fetchone()
             events = [public_event(row) for row in rows]
             cursor = events[-1]["sequence"] if events else after
-            return {"run": public_run(run, answer["content"] if answer else None), "events": events,
+            projected = public_run(run, answer["content"] if answer else None)
+            if isinstance(projected["output"], dict):
+                projected["output"].pop("business_observation", None)
+                if receipt := answer_receipt(business_observations(conn, (run_id,)).get(run_id), projected["output"]):
+                    projected["output"]["business_observation"] = receipt
+            return {"run": projected, "events": events,
                     "next_after": cursor, "has_more": cursor < run["event_seq"]}
 
     def activity(self, session_id: str, *, access: RunAccess) -> str | None:

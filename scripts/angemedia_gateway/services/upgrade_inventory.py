@@ -6,6 +6,7 @@ import re
 
 from ..assistant_runtime_contract import ACTIVE_RUN_STATUSES, TERMINAL_RUN_STATUSES
 from ..db.connection import readonly_snapshot
+from ..db.catalog_snapshots import CATALOG_COLUMNS, missing_catalog_columns
 from ..db.legacy_job_reviews import LEGACY_JOB_REVIEWS_VERSION
 from ..db.migrations import BASE_SCHEMA_VERSIONS, MIGRATIONS
 from ..job_submission import submission_intent_hash
@@ -15,6 +16,7 @@ from ..queue.settings import WORKER_TASK_NAME
 from ..repositories.assistant_action_execution import job_intent_digest, load_grant
 from ..repositories.image_task_receipts import image_task_receipts
 from ..repositories.jobs import JOB_STAGES_BY_KIND, VALID_JOB_STAGES, VALID_JOB_STATUSES
+from .catalog_upgrade_inventory import scan_catalog_revisions
 from .job_control import recovery_state
 from .legacy_job_evidence import has_legacy_submission_rejection
 from .legacy_job_reviews import scan_legacy_job_reviews
@@ -101,7 +103,24 @@ def _schema(conn, out):
             if row[0] not in known:
                 out.add('schema_migration_unknown', True, migration_digest=hashlib.sha256(str(row[0]).encode()).hexdigest())
         applied = {r[0] for r in conn.execute('SELECT version FROM schema_migrations') if r[0] in known}
+        catalog_versions = {'catalog_snapshot_store_v1', 'job_catalog_pins_v1'}
+        catalog_tables = CATALOG_COLUMNS.keys() - {'jobs'}
+        pin_column = any(r[1] == 'catalog_digest' for r in conn.execute('PRAGMA table_info(jobs)'))
+        pre_catalog = (not missing_tables and not missing_columns and not pin_column
+                       and not tables.intersection(catalog_tables) and not applied.intersection(catalog_versions)
+                       and known - catalog_versions <= applied)
+        if pre_catalog:
+            # Previous complete schema is readable, not damaged. Keep the existing pending-migration exit gate.
+            out.add('catalog_schema_migration_pending', True)
+        elif applied.intersection(catalog_versions) or pin_column or tables.intersection(catalog_tables):
+            gaps = missing_catalog_columns(conn)
+            if gaps or not catalog_versions <= applied:
+                out.add('catalog_schema_incomplete', True, missing_columns=gaps)
+            if not gaps:
+                scan_catalog_revisions(conn, out)
         for version, _ in MIGRATIONS:
+            if pre_catalog and version in catalog_versions:
+                continue
             # 审阅表用于附加诊断，旧库仍按原发布门槛评估。
             if version not in applied and version != LEGACY_JOB_REVIEWS_VERSION:
                 out.add('schema_migration_missing', True, migration=version)

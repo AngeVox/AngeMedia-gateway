@@ -1,7 +1,7 @@
 import { api } from '../api.js';
 import { el } from './dom.js';
 import { button } from './buttons.js';
-import { actionText as text, actionField, actionVersion, actionValue, actionProvider, actionPolicyText } from '../lib/assistant-action-copy.js';
+import { actionText as text, actionField, actionVersion, actionValue, actionProvider, actionPolicyText, artworkLinkLabel } from '../lib/assistant-action-copy.js';
 import { formatDate } from '../lib/format.js';
 import { mediaProgress, isActionAsset } from '../lib/assistant-media-presentation.js';
 
@@ -33,6 +33,7 @@ export class AssistantActionCard {
     this.onNavigate = onNavigate;
     this.controller = controller; this.acknowledged = new Set();
     this.header = el('strong'); this.body = el('div'); this.confirmations = el('div', { class: 'assistant-action-checks' });
+    this.draftState = el('p', { class: 'card-subtitle assistant-action-draft-state', hidden: true });
     this.expiry = el('p', { class: 'card-subtitle', hidden: true });
     this.notice = el('p', { class: 'assistant-action-notice', role: 'status', ariaLive: 'polite' });
     this.editor = el('div', { class: 'assistant-action-editor', hidden: true });
@@ -44,7 +45,7 @@ export class AssistantActionCard {
     this.revoke = button(text('withdraw'), { onClick: () => controller.revoke(this.action) });
     this.refresh = button(text('refresh'), { size: 'sm', onClick: () => controller.read(this.action.id).catch((error) => controller.fail(error)) });
     this.controls = el('div', { class: 'action-row assistant-action-controls' }, this.submit, this.edit, this.recheck, this.revoke, this.refresh);
-    this.node = el('article', { class: 'assistant-action-card', dataset: { actionId: action.id } }, this.header, this.body,
+    this.node = el('article', { class: 'assistant-action-card', dataset: { actionId: action.id } }, this.header, this.draftState, this.body,
       this.expiry, this.confirmations, this.notice, this.editor, this.controls,
       el('div', { class: 'assistant-action-job' }, this.progress, this.job));
     this.update(action, {});
@@ -53,7 +54,11 @@ export class AssistantActionCard {
     const versionChanged = this.action && (this.action.version !== action.version || this.action.binding_digest !== action.binding_digest);
     this.action = action; this.busy = busy; this.error = error;
     if (versionChanged) this.acknowledged.clear();
-    this.header.textContent = `${text(action.review?.kind || 'proposal')} · ${text(action.status)} · ${actionVersion(action.version)}`;
+    const status = action.status === 'superseded' ? text('action_version_conflict')
+      : text(action.status === 'draft' && action.review?.allowed === false ? 'draftBlocked' : action.status);
+    this.header.textContent = `${text(action.review?.kind || 'proposal')} · ${status} · ${actionVersion(action.version)}`;
+    this.draftState.hidden = action.status !== 'draft' || !!action.job;
+    this.draftState.textContent = this.draftState.hidden ? '' : text('draftNotSubmitted');
     const key = JSON.stringify([action.version, action.review]);
     if (key !== this.reviewKey) {
       this.reviewKey = key; this.body.textContent = ''; this.confirmations.textContent = '';
@@ -63,7 +68,12 @@ export class AssistantActionCard {
           el('div', { class: 'assistant-action-prompt', tabindex: 0 }, review.request.prompt),
           parameters(review.request), el('h4', {}, text('routes')),
           el('ul', {}, ...(review.routes || []).map(routeEvidence)),
-          el('p', { class: 'card-subtitle' }, text('evidence')), el('p', {}, text('cost')));
+          el('p', { class: 'card-subtitle' }, text('evidence')),
+          el('p', { class: 'assistant-action-cost' }, text((review.required_acknowledgements || []).includes('may_incur_cost') ? 'costMayApply' : 'cost')));
+        const negativePrompt = review.request.negative_prompt;
+        if (review.kind === 'image' && (negativePrompt == null || (typeof negativePrompt === 'string' && !negativePrompt.trim()))) {
+          this.body.append(el('p', { class: 'card-subtitle assistant-action-negative' }, text('negativeNotSet')));
+        }
         if (!review.allowed) this.body.append(el('p', { class: 'assistant-action-blocked' },
           text('blocked'), ' ', (review.blocked_reasons || []).map((reason) => text(reason)).join(' · ')));
         for (const acknowledgement of review.required_acknowledgements || []) {
@@ -91,12 +101,13 @@ export class AssistantActionCard {
         if (/^[a-f0-9]{32}$/.test(action.job.id)) this.job.append(el('a', { href: `#/jobs/${action.job.id}`,
           class: 'assistant-action-detail', onclick: () => this.onNavigate?.() }, text('jobDetails')));
         if (action.job.status === 'succeeded') {
-          for (const asset of visibleAssets) {
+          for (const [index, asset] of visibleAssets.entries()) {
             const href = asset.id ? `#/assets/${encodeURIComponent(asset.id)}` : api.assetUrl(asset.url_path, { preview: true });
             if (!href) continue;
-            this.job.append(el('a', { href, class: 'assistant-action-asset',
+            const { label, accessibleName } = artworkLinkLabel(index, visibleAssets.length, asset.prompt || action.review?.request?.prompt);
+            this.job.append(el('a', { href, class: 'assistant-action-asset', 'aria-label': accessibleName,
               ...(asset.id ? { onclick: () => this.onNavigate?.() } : { target: '_blank', rel: 'noopener noreferrer' }),
-            }, [text('artwork'), asset.filename].filter(Boolean).join(' · ')));
+            }, label));
           }
         }
       }

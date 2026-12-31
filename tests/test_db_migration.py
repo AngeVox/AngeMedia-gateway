@@ -347,3 +347,46 @@ class ExistingTablesIntactTest(_DbTestBase):
         finally:
             C.DB_FILE = original
         self.assertTrue({"claim_token", "claim_expires_at", "broker_message_id", "version"}.issubset(columns))
+
+
+class QueueRecoveryMigrationTest(_DbTestBase):
+    def test_legacy_queue_marker_does_not_strand_dispatcher(self):
+        """The earliest queue marker alone does not guarantee the scanner's schema."""
+        from unittest.mock import Mock
+        from angemedia_gateway.services.job_dispatcher import JobDispatcher
+        from angemedia_gateway.repositories.jobs import get_job
+
+        legacy = Path(self._tmp_dir) / "legacy-recovery.db"
+        with closing(sqlite3.connect(legacy)) as old, old:
+            old.executescript("""
+                CREATE TABLE schema_migrations(version TEXT PRIMARY KEY, applied_at TEXT NOT NULL);
+                INSERT INTO schema_migrations VALUES('queue_foundation_v1','2026-01-01T00:00:00+00:00');
+                CREATE TABLE jobs(id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL,
+                                  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                INSERT INTO jobs VALUES('old-video','video','running',
+                                        '2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00');
+            """)
+        self._config_mod.DB_FILE = legacy
+        try:
+            init_db()
+            init_db()
+            backend = Mock()
+            dispatcher = JobDispatcher(queue_backend=backend, batch_size=1, lease_seconds=1,
+                                       max_attempts=1, retry_base_seconds=.1)
+            self.assertEqual(dispatcher.dispatch_once().claimed, 0)
+            backend.publish.assert_not_called()
+            job = get_job('old-video')
+            self.assertEqual((job['status'], job['stage']), ('running', 'admitted'))
+            self.assertIsNone(job['external_task_id'])
+            self.assertIsNone(job['provider'])
+            self.assertEqual(job['created_at'], '2026-01-01T00:00:00+00:00')
+            self.assertEqual(job['updated_at'], '2026-01-01T00:00:00+00:00')
+            with closing(sqlite3.connect(legacy)) as conn:
+                markers = conn.execute("SELECT applied_at FROM schema_migrations WHERE version='queue_foundation_v1'").fetchall()
+                self.assertEqual(markers, [('2026-01-01T00:00:00+00:00',)])
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 1)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM job_dispatches").fetchone()[0], 0)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM job_attempts").fetchone()[0], 0)
+                self.assertIsNotNone(conn.execute("SELECT 1 FROM sqlite_master WHERE name='idx_queued_video_stage_reconcile'").fetchone())
+        finally:
+            self._config_mod.DB_FILE = self.db_path

@@ -62,14 +62,15 @@ release(result);await pending;assert.equal(promptInput.value,'Edited behind fixt
 assert.equal(layer().querySelector('[data-prompt-copilot-body]').textContent.includes('English explanation'),true);
 """)
 
-    def test_explicit_apply_uses_callback_once_and_reads_display_language_fields(self):
+    def test_apply_english_only_updates_prompt_once_even_when_model_or_size_is_suggested(self):
         self.run_case(r"""
-api.post=async()=>result;let applied=0;
+api.post=async()=>({...result, route:{provider:'agnes_video',model:'agnes-video-2.5',display_name:'Agnes Video 2.5',size:'1080P'}});let applied=0;
 openPromptCopilot({promptInput,mediaType:'image',onApply:()=>{applied++;return false;}});await flush();
 assert.equal(promptInput.value,'Original draft');assert.equal(applied,0);
 assert.ok(layer().textContent.includes('English note'));assert.ok(!layer().textContent.includes('中文说明'));
-const apply=action('Apply English prompt');apply.listeners.click();apply.listeners.click();
-assert.equal(promptInput.value,'English suggestion');assert.equal(promptInput.inputEvents,1);assert.equal(applied,1);
+assert.ok(layer().textContent.includes('Agnes Video 2.5'));assert.ok(layer().textContent.includes('1080P'));
+const apply=action('Apply prompt');apply.listeners.click();apply.listeners.click();
+assert.equal(promptInput.value,'English suggestion');assert.equal(promptInput.inputEvents,1);assert.equal(applied,0);
 assert.equal(layer(),undefined);assert.equal(document.activeElement,promptInput);
 """)
 
@@ -90,9 +91,56 @@ for(const rejectLate of [false,true]){
     def test_empty_success_is_retryable_and_detached_form_cannot_be_applied(self):
         self.run_case(r"""
 api.post=async()=>({model_prompt_en:'   '});openPromptCopilot({promptInput,mediaType:'image'});await flush();
-assert.ok(action('Try suggestion again'));assert.equal(action('Apply English prompt'),undefined);
+assert.ok(action('Try suggestion again'));assert.equal(action('Apply prompt'),undefined);
 api.post=async()=>result;await action('Try suggestion again').listeners.click();promptInput.remove();
-action('Apply English prompt').listeners.click();assert.equal(promptInput.value,'Original draft');assert.ok(layer());
+action('Apply prompt').listeners.click();assert.equal(promptInput.value,'Original draft');assert.ok(layer());
+action('Keep original').listeners.click();
+""")
+
+    def test_inapplicable_draft_is_a_review_warning_not_a_replacement_or_copy(self):
+        self.run_case(r"""
+let sent;api.post=async (_path, payload)=>{sent=payload;return {...result,can_apply:false,model_prompt_en:'',warnings:['Review required']};};
+openPromptCopilot({promptInput,mediaType:'image',getFormContext:()=>({negativePrompt:'watermarks, people'})});
+await flush();
+assert.equal(sent.negative_prompt,'watermarks, people');
+assert.ok(layer().textContent.includes('Review required'));
+assert.ok(layer().textContent.includes('Draft for review (cannot be applied)'));
+assert.equal(String(action('Apply prompt').disabled),'true');assert.equal(String(action('Copy prompt').disabled),'true');
+action('Apply prompt').listeners.click();
+assert.equal(promptInput.value,'Original draft');assert.ok(layer());
+action('Keep original').listeners.click();
+""")
+
+    def test_review_cannot_overwrite_an_original_or_settings_changed_since_request(self):
+        self.run_case(r"""
+api.post=async()=>({...result,can_apply:true});
+let state={selectedModel:'qwen-edit',negativePrompt:'none'};
+openPromptCopilot({promptInput,mediaType:'image',getFormContext:()=>state});await flush();
+state={...state,negativePrompt:'no watermarks'};
+action('Apply prompt').listeners.click();assert.equal(promptInput.value,'Original draft');assert.ok(layer());
+action('Keep original').listeners.click();
+openPromptCopilot({promptInput,mediaType:'image',getFormContext:()=>state});await flush();
+promptInput.value='Newer draft';
+action('Apply prompt').listeners.click();assert.equal(promptInput.value,'Newer draft');assert.ok(layer());
+action('Keep original').listeners.click();
+""")
+
+    def test_form_context_sends_only_role_counts_and_current_selection(self):
+        self.run_case(r"""
+let sent;
+api.post=async (_path, payload)=>{sent=payload;return result;};
+const {videoReferenceContext}=await import('./studio/features/generate-video/reference-payload.js');
+const model={capabilities:{image_to_video:true},ref_input_spec:{roles:['first_frame','last_frame'],max_total:2,formats:['url']}};
+const metadata=videoReferenceContext(model,{asset:'',assets:[],firstFrame:'https://private.invalid/a',lastFrame:'https://private.invalid/b',urls:''},0,{},()=>{},'keyframe');
+assert.deepEqual(metadata,{operation:'image_to_video',mode:'keyframe',roles:{first_frame:1,last_frame:1}});
+openPromptCopilot({promptInput,mediaType:'video',getFormContext:()=>({
+  referenceContext:metadata,selectedModel:'fixture-video',localReferenceState:{url:'https://private.invalid/a'},
+})});
+await flush();
+assert.deepEqual(sent.reference_context,metadata);
+assert.equal(sent.selected_model,'fixture-video');
+assert.ok(!JSON.stringify(sent).includes('private.invalid'));
+assert.equal(promptInput.value,'Original draft');
 action('Keep original').listeners.click();
 """)
 
@@ -111,7 +159,7 @@ Object.defineProperty(globalThis,'navigator',{configurable:true,value:{clipboard
  copied=text;return new Promise(resolve=>{release=resolve;});
 }}}});
 api.post=async()=>result;openPromptCopilot({promptInput,mediaType:'image'});await flush();
-const copy=action('Copy English prompt');
+const copy=action('Copy prompt');
 const pending=copy.listeners.click({currentTarget:copy});action('Keep original').listeners.click();
 release();await pending;assert.equal(copied,'English suggestion');assert.equal(toasts.children.length,0);
 assert.equal(promptInput.value,'Original draft');
@@ -138,9 +186,8 @@ class WebStudioPromptCopilotContractTest(unittest.TestCase):
     def test_generate_image_prompt_copilot_is_real_entry_not_wip(self) -> None:
         self.assertIn("openPromptCopilot", self.image)
         self.assertIn("mediaType: 'image'", self.image)
-        self.assertIn("onApply: applyPromptCopilotResult", self.image)
-        self.assertIn("catalogProviderValue(model.provider_id)", self.image)
-        self.assertIn("modelMatchesHint", self.image)
+        self.assertNotIn("applyPromptCopilotResult", self.image)
+        self.assertNotIn("modelMatchesHint", self.image)
         self.assertNotIn("showWipFeature({ title: t('wip.promptCopilotTitle')", self.image)
         self.assertIn("'generateImage.promptCopilotAction': '提示词助手'", self.i18n)
         self.assertIn("'generateImage.promptCopilotAction': 'Prompt Copilot'", self.i18n)
@@ -148,9 +195,9 @@ class WebStudioPromptCopilotContractTest(unittest.TestCase):
     def test_generate_video_prompt_copilot_is_real_entry_not_wip(self) -> None:
         self.assertIn("openPromptCopilot", self.video)
         self.assertIn("mediaType: 'video'", self.video)
-        self.assertIn("onApply: applyPromptCopilotResult", self.video)
-        self.assertIn("modelMatchesHint", self.video)
-        self.assertIn("applySizeSuggestion", self.video)
+        self.assertNotIn("applyPromptCopilotResult", self.video)
+        self.assertNotIn("modelMatchesHint", self.video)
+        self.assertNotIn("applySizeSuggestion", self.video)
         self.assertNotIn("showWipFeature({ title: t('wip.promptCopilotTitle')", self.video)
         self.assertIn("generateVideo.promptCopilotAction", self.video)
 
@@ -161,8 +208,8 @@ class WebStudioPromptCopilotContractTest(unittest.TestCase):
         self.assertNotIn("/assistant/generate", self.copilot)
         self.assertNotIn("fetch(", self.copilot)
         self.assertNotIn("setInterval", self.copilot)
-        self.assertIn("onApply", self.copilot)
-        self.assertIn("onApply(result)", self.copilot)
+        self.assertNotIn("onApply(result)", self.copilot)
+        self.assertIn("renderRecommendation(result.route)", self.copilot)
         self.assertIn("promptCopilot.timeline", self.copilot + self.i18n)
         self.assertIn("promptCopilot.timeline.local_prompt_enhancer", self.copilot + self.i18n)
         self.assertIn("promptCopilot.timeline.llm_prompt_copilot", self.copilot + self.i18n)

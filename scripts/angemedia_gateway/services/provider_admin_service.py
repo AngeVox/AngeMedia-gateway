@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..providers.catalog.loader import CatalogValidationError, load_provider_catalog
+from ..providers.catalog.snapshot import CatalogSnapshotUnavailable, get_catalog
 from ..providers.errors import ProviderError
 from ..repositories.settings import (
     BUILTIN_PROVIDER_CONFIG_KEYS,
@@ -218,9 +218,10 @@ class ProviderAdminService:
 
     def _catalog_provider_exists(self, provider_id: str) -> bool:
         try:
-            catalog = load_provider_catalog()
-        except CatalogValidationError:
-            return False
+            catalog = get_catalog()
+        except CatalogSnapshotUnavailable:
+            # Never create a custom provider under an ID we cannot classify.
+            raise ProviderAdminError(503, {"code": "catalog_snapshot_unavailable"}) from None
         return provider_id in catalog.providers_by_id
 
 
