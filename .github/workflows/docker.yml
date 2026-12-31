@@ -115,7 +115,7 @@ jobs:
 
       - name: Build multi-architecture image and optionally push
         id: build
-        if: github.event_name != 'push' || steps.existing.outputs.digest == ''
+        if: github.event_name != 'pull_request' && (github.event_name != 'push' || steps.existing.outputs.digest == '')
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -127,6 +127,47 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # A PR must exercise both actual runtime images, not just build layers.
+      # Load one architecture at a time without publishing anything.
+      - name: Build PR amd64 image
+        if: github.event_name == 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: local/angemedia-smoke:amd64
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=pr-amd64
+          cache-to: type=gha,scope=pr-amd64,mode=max
+
+      - name: Build PR arm64 image
+        if: github.event_name == 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/arm64
+          load: true
+          push: false
+          tags: local/angemedia-smoke:arm64
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=pr-arm64
+          cache-to: type=gha,scope=pr-arm64,mode=max
+
+      - name: Smoke test both PR images
+        if: github.event_name == 'pull_request'
+        env:
+          SOURCE_COMMIT: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'from scripts.angemedia_gateway.version import __version__; print(__version__)')
+          for arch in amd64 arm64; do
+            bash tools/release/image-index.sh smoke "local/angemedia-smoke:$arch" "$arch" "$SOURCE_COMMIT" "$version"
+          done
 
       - name: Verify both release platforms and publish the version tag
         id: verified
