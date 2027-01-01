@@ -55,6 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Resolve the release identity
         id: plan
@@ -77,8 +78,7 @@ jobs:
                 [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]
                 [[ "$EXPECTED" =~ ^sha256:[a-f0-9]{64}$ ]]
               fi
-              git fetch --no-tags --depth=1 origin "refs/tags/$VERSION"
-              [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$SOURCE" ]]
+              SOURCE=$(bash tools/release/release-source.sh "$MODE" "$VERSION" "$SOURCE" resolve)
               ;;
             edge|check)
               if [[ "$MODE" == edge ]]; then
@@ -94,6 +94,8 @@ jobs:
           fi
           printf 'mode=%s\nsource=%s\nversion=%s\n' "$MODE" "$SOURCE" "$VERSION" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v3
+        with:
+          cache-binary: ${{ github.event_name == 'pull_request' }}
         if: github.event_name != 'pull_request' && (steps.plan.outputs.mode == 'release' || steps.plan.outputs.mode == 'recover')
       - uses: docker/login-action@v3
         if: github.event_name != 'pull_request' && (steps.plan.outputs.mode == 'release' || steps.plan.outputs.mode == 'recover')
@@ -138,13 +140,14 @@ jobs:
           persist-credentials: false
       - name: Confirm runner architecture
         run: test "$(uname -m)" = "$MACHINE"
-      - uses: actions/checkout@v5
+      - name: Bind native build to the workflow checkout
         if: env.EXISTING == ''
-        with:
-          ref: ${{ env.SOURCE }}
-          path: build-source
-          persist-credentials: false
+        run: |
+          set -euo pipefail
+          [[ "$MODE" != recover && "$(git rev-parse 'HEAD^{commit}')" == "$SOURCE" ]]
       - uses: docker/setup-buildx-action@v3
+        with:
+          cache-binary: ${{ github.event_name == 'pull_request' }}
       - uses: docker/login-action@v3
         if: github.event_name != 'pull_request' && env.MODE != 'check'
         with:
@@ -164,15 +167,15 @@ jobs:
         if: env.EXISTING == ''
         uses: docker/build-push-action@v6
         with:
-          context: ./build-source
-          file: ./build-source/Dockerfile
+          context: .
+          file: ./Dockerfile
           platforms: linux/${{ matrix.arch }}
           labels: ${{ steps.meta.outputs.labels }}
           load: ${{ env.MODE == 'check' }}
           tags: ${{ env.MODE == 'check' && format('local/angemedia-smoke:{0}', matrix.arch) || '' }}
           outputs: ${{ github.event_name != 'pull_request' && env.MODE != 'check' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || '' }}
-          cache-from: type=gha,scope=native-${{ matrix.arch }}
-          cache-to: type=gha,scope=native-${{ matrix.arch }},mode=max
+          cache-from: ${{ github.event_name == 'pull_request' && format('type=gha,scope=native-{0}', matrix.arch) || '' }}
+          cache-to: ${{ github.event_name == 'pull_request' && format('type=gha,scope=native-{0},mode=max', matrix.arch) || '' }}
       - name: Smoke test the native image
         env:
           BUILT: ${{ steps.build.outputs.digest }}
@@ -204,6 +207,7 @@ jobs:
     outputs:
       digest: ${{ steps.publish.outputs.digest }}
     env:
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       SOURCE: ${{ needs.prepare.outputs.source }}
       VERSION: ${{ needs.prepare.outputs.version }}
       MODE: ${{ needs.prepare.outputs.mode }}
@@ -211,8 +215,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: docker/setup-buildx-action@v3
+        with:
+          cache-binary: ${{ github.event_name == 'pull_request' }}
       - uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -238,7 +245,8 @@ jobs:
           index=tools/release/image-index.sh
           check_source() {
             if [[ "$MODE" != edge ]]; then
-              git fetch --no-tags --depth=1 origin "refs/tags/$VERSION"
+              bash tools/release/release-source.sh "$MODE" "$VERSION" "$SOURCE" resolve > /dev/null
+              git fetch --no-tags origin "refs/tags/$VERSION"
               [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$SOURCE" ]]
             fi
           }

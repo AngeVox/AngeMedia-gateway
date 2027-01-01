@@ -31,6 +31,9 @@ on:
 permissions:
   contents: read
 
+# Release and recovery never need shared caches, including called workflows.
+cache-mode: none
+
 concurrency:
   # All writers share the entire release transaction. A PR never blocks it.
   group: ${{ github.event_name == 'pull_request' && format('release-preview-{0}', github.run_id) || format('release-publish-{0}', github.repository) }}
@@ -74,15 +77,10 @@ jobs:
               esac;;
             *) exit 1;;
           esac
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]
-          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
-          if [[ "$MODE" != preview ]]; then
-            git merge-base --is-ancestor "$SOURCE_COMMIT" "refs/remotes/origin/$DEFAULT_BRANCH"
-            [[ "$(git rev-parse "refs/tags/${TAG}^{commit}")" == "$SOURCE_COMMIT" ]]
-          fi
+          SOURCE_COMMIT=$(bash tools/release/release-source.sh "$MODE" "$TAG" "$SOURCE_COMMIT" resolve)
           printf 'mode=%s\ntag=%s\nsha=%s\n' "$MODE" "$TAG" "$SOURCE_COMMIT" >> "$GITHUB_OUTPUT"
 
-  build:
+  source_tests:
     needs: target
     if: needs.target.outputs.mode != 'latest'
     runs-on: ubuntu-24.04
@@ -92,18 +90,20 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ needs.target.outputs.sha }}
-          path: source
-          persist-credentials: false
+      - name: Resolve source from the event or release tag
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          MODE: ${{ needs.target.outputs.mode }}
+        run: bash tools/release/release-source.sh "$MODE" "$TAG" "$SOURCE_COMMIT" tests
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
       - uses: actions/setup-node@v6
         with:
           node-version: '20'
+          package-manager-cache: false
       - name: Install dependencies
         working-directory: source
         run: python -m pip install -r requirements.lock
@@ -117,6 +117,24 @@ jobs:
           for f in "${js_files[@]}"; do node --check "$f"; done
           python -m unittest discover -s tests -v
           python -m unittest discover -s tools/agent_lab -p 'test_*.py' -v
+
+  build:
+    needs: [target, source_tests]
+    if: needs.target.outputs.mode != 'latest'
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ needs.target.outputs.tag }}
+      SOURCE_COMMIT: ${{ needs.target.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve source from the event or release tag
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          MODE: ${{ needs.target.outputs.mode }}
+        run: bash tools/release/release-source.sh "$MODE" "$TAG" "$SOURCE_COMMIT" objects
       - name: Package committed source, skill and release notes
         run: |
           mkdir -p stage
@@ -161,12 +179,13 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ needs.target.outputs.sha }}
-          path: source
-          persist-credentials: false
+      - name: Resolve source from the event or release tag
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          MODE: ${{ needs.target.outputs.mode }}
+        run: bash tools/release/release-source.sh "$MODE" "$TAG" "$SOURCE_COMMIT" objects
       - uses: actions/download-artifact@v4
         with:
           name: release-inputs
@@ -209,25 +228,29 @@ jobs:
     env:
       TAG: ${{ needs.target.outputs.tag }}
       SOURCE_COMMIT: ${{ needs.target.outputs.sha }}
-      GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       IMAGE: ${{ vars.DOCKERHUB_REPOSITORY }}
       DIGEST: ${{ needs.publish_docker.outputs.digest }}
     steps:
       - uses: actions/checkout@v5
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ needs.target.outputs.sha }}
-          path: source
-          persist-credentials: false
+      - name: Resolve source from the event or release tag
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          MODE: ${{ needs.target.outputs.mode }}
+        run: bash tools/release/release-source.sh "$MODE" "$TAG" "$SOURCE_COMMIT" objects
       - uses: actions/download-artifact@v4
         with:
           name: prepared-release
           path: staged
       - uses: docker/setup-buildx-action@v3
+        with:
+          cache-binary: false
       - name: Stage, read back and publish verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: bash tools/release/publish-draft.sh source staged/dist staged/angemedia-release-notes.md
 
   latest_target:
@@ -249,6 +272,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@v3
+        with:
+          cache-binary: false
       - id: snapshot
         run: python3 tools/release/reconcile.py latest-snapshot
 
@@ -266,6 +291,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@v3
+        with:
+          cache-binary: false
       - name: Verify current stable image on native hardware
         env:
           ARCH: ${{ matrix.arch }}
@@ -294,6 +321,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@v3
+        with:
+          cache-binary: false
       - uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
