@@ -2,231 +2,301 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v*'
-  # Explicit recovery, not a new version publication.
+    tags: ['v*']
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - '.github/workflows/docker.yml'
+      - 'tools/release/**'
+      - 'tests/test_release*.py'
+      - 'CHANGELOG.md'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Recover a tagged version or reconcile latest
+        type: choice
+        required: true
+        default: latest
+        options: [latest, recover]
+      version_tag:
+        description: Existing immutable Git and Docker version tag (recover only)
+        type: string
+      source_commit:
+        description: Full release commit SHA (recover only)
+        type: string
+      recovery_digest:
+        description: Published Docker index digest (recover only)
+        type: string
 
-# Retries of the same tag must not race to claim it.
+permissions:
+  contents: read
+
 concurrency:
-  group: release-${{ github.repository }}-${{ github.ref }}
+  # All writers share the entire release transaction. A PR never blocks it.
+  group: ${{ github.event_name == 'pull_request' && format('release-preview-{0}', github.run_id) || format('release-publish-{0}', github.repository) }}
+  # GitHub may replace a pending run. Re-run a superseded tag push or, if
+  # its version image already exists, use recover with the original receipt.
   cancel-in-progress: false
 
 jobs:
-  build:
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-
+  target:
+    if: github.event_name != 'workflow_dispatch' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    outputs:
+      mode: ${{ steps.target.outputs.mode }}
+      tag: ${{ steps.target.outputs.tag }}
+      sha: ${{ steps.target.outputs.sha }}
     steps:
       - uses: actions/checkout@v5
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
         with:
-          python-version: "3.11"
-
-      - name: Prepare release notes
-        shell: bash
+          fetch-depth: 0
+          persist-credentials: false
+      - id: target
+        name: Select and validate release source
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          MODE: ${{ inputs.mode }}
+          TAG: ${{ inputs.version_tag }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          EXPECTED_DIGEST: ${{ inputs.recovery_digest }}
         run: |
-          runtime_tag="$(python -c 'from scripts.angemedia_gateway.version import __version__; print(__version__)')"
-          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] || [[ "${GITHUB_REF_NAME%%-*}" != "$runtime_tag" ]]; then
-            echo "Release tag $GITHUB_REF_NAME does not match runtime version $runtime_tag"
-            exit 1
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            push) MODE=release; TAG=$GITHUB_REF_NAME; SOURCE_COMMIT=$(git rev-parse 'HEAD^{commit}');;
+            pull_request)
+              MODE=preview; SOURCE_COMMIT=$(git rev-parse 'HEAD^{commit}')
+              TAG=$(python -c 'from scripts.angemedia_gateway.version import __version__; print(__version__)');;
+            workflow_dispatch)
+              case "$MODE" in
+                latest) [[ -z "$TAG$SOURCE_COMMIT$EXPECTED_DIGEST" ]]; echo 'mode=latest' >> "$GITHUB_OUTPUT"; exit 0;;
+                recover) [[ "$EXPECTED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]];;
+                *) exit 1;;
+              esac;;
+            *) exit 1;;
+          esac
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$MODE" != preview ]]; then
+            git merge-base --is-ancestor "$SOURCE_COMMIT" "refs/remotes/origin/$DEFAULT_BRANCH"
+            [[ "$(git rev-parse "refs/tags/${TAG}^{commit}")" == "$SOURCE_COMMIT" ]]
           fi
-          heading="## [$runtime_tag]"
-          notes="$RUNNER_TEMP/angemedia-release-notes.md"
-          awk -v heading="$heading" '
-            $0 == heading || index($0, heading " ") == 1 { section = 1; next }
-            /^## \[/ && section { exit }
-            section { print }
-          ' CHANGELOG.md > "$notes"
-          if ! grep -q '[^[:space:]]' "$notes"; then
-            echo "Release notes missing for $GITHUB_REF_NAME"
-            exit 1
-          fi
+          printf 'mode=%s\ntag=%s\nsha=%s\n' "$MODE" "$TAG" "$SOURCE_COMMIT" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v6
+  build:
+    needs: target
+    if: needs.target.outputs.mode != 'latest'
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ needs.target.outputs.tag }}
+      SOURCE_COMMIT: ${{ needs.target.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v5
         with:
-          node-version: "20"
-
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.target.outputs.sha }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '20'
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.lock
-
-      - name: Repository hygiene
-        run: |
-          forbidden="$(
-            {
-              find . -maxdepth 1 \( -name 'AUDIT*.md' -o -name 'HANDOFF*.md' -o -name '*Release-Report*.md' -o -name 'DEVELOPMENT.md' -o -name 'design-qa.md' \) -print
-              find ./docs/assistant -maxdepth 1 -name 'EXECUTION_PLAN.md' -print 2>/dev/null
-            }
-          )"
-          if [ -n "$forbidden" ]; then
-            echo "Forbidden development documents found:"
-            echo "$forbidden"
-            exit 1
-          fi
-
+        working-directory: source
+        run: python -m pip install -r requirements.lock
       - name: Syntax and tests
+        working-directory: source
         run: |
+          set -euo pipefail
           python -m compileall scripts tests
           mapfile -t js_files < <(find app/www/assets -type f -name '*.js' | sort)
-          if ((${#js_files[@]} == 0)); then
-            echo "No JavaScript files found for syntax check"
-            exit 1
-          fi
-          for f in "${js_files[@]}"; do
-            node --check "$f"
-          done
+          (( ${#js_files[@]} > 0 ))
+          for f in "${js_files[@]}"; do node --check "$f"; done
           python -m unittest discover -s tests -v
           python -m unittest discover -s tools/agent_lab -p 'test_*.py' -v
-
-      - name: Package gateway and skill
+      - name: Package committed source, skill and release notes
         run: |
-          gateway="angemedia-gateway-${GITHUB_REF_NAME}.tar.gz"
-          skill="angemedia-skill-${GITHUB_REF_NAME}.tar.gz"
-          # 只打包发布提交，验收生成的缓存和临时数据不会进入制品。
-          git archive --format=tar.gz --output="$gateway" "$GITHUB_SHA"
-
-          if tar tzf "$gateway" | grep -E '(^|/)(\.env|generated/|uploads/|output/|DEVELOPMENT\.md|AUDIT[^/]*\.md|HANDOFF[^/]*\.md|.*Release-Report.*\.md|design-qa\.md|docs/assistant/EXECUTION_PLAN\.md)$'; then
-            echo "Gateway package contains forbidden release files"
-            exit 1
-          fi
-
-          skill_stage="$(mktemp -d)"
-          trap 'rm -rf -- "$skill_stage"' EXIT
-          tar xzf "$gateway" -C "$skill_stage" --strip-components=1 skill
-          tar czf "$skill" -C "$skill_stage" .
-          ls -lh "$gateway" "$skill"
-
-      - name: Stage verified source, skill and notes
-        uses: actions/upload-artifact@v4
+          mkdir -p stage
+          python3 tools/release/release_payload.py notes source "$TAG" stage/angemedia-release-notes.md
+          python3 tools/release/release_payload.py package source "$SOURCE_COMMIT" "$TAG" stage/dist
+      - uses: actions/upload-artifact@v4
         with:
           name: release-inputs
-          path: |
-            angemedia-gateway-${{ github.ref_name }}.tar.gz
-            angemedia-skill-${{ github.ref_name }}.tar.gz
-          if-no-files-found: error
-          overwrite: true
-
-      - name: Stage notes
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-notes
-          path: ${{ runner.temp }}/angemedia-release-notes.md
+          path: stage
           if-no-files-found: error
           overwrite: true
 
   publish_docker:
-    needs: build
+    needs: [target, build]
+    if: github.event_name != 'pull_request' && (needs.target.outputs.mode == 'release' || needs.target.outputs.mode == 'recover')
     permissions:
       contents: read
       packages: read
     uses: ./.github/workflows/docker.yml
+    with:
+      publish_mode: ${{ needs.target.outputs.mode }}
+      source_commit: ${{ needs.target.outputs.sha }}
+      version_tag: ${{ needs.target.outputs.tag }}
+      recovery_digest: ${{ inputs.recovery_digest || '' }}
     secrets:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
-  publish_release:
-    needs: [build, publish_docker]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+  # Both paths consume the staged files using the same receipt contract.
+  # PRs use a local fixture digest, never registry credentials or release writes.
+  prepare_receipt:
+    needs: [target, build, publish_docker]
+    if: >-
+      ${{ !cancelled() && needs.build.result == 'success' &&
+          (needs.publish_docker.result == 'success' || needs.target.outputs.mode == 'preview') }}
+    runs-on: ubuntu-24.04
     env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      IMAGE: ${{ needs.publish_docker.outputs.image }}
-      DIGEST: ${{ needs.publish_docker.outputs.digest }}
+      TAG: ${{ needs.target.outputs.tag }}
+      SOURCE_COMMIT: ${{ needs.target.outputs.sha }}
+      IMAGE: ${{ needs.target.outputs.mode == 'preview' && 'local/angemedia-preview' || vars.DOCKERHUB_REPOSITORY }}
+      DIGEST: ${{ needs.target.outputs.mode == 'preview' && 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' || needs.publish_docker.outputs.digest }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.target.outputs.sha }}
+          path: source
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: release-inputs
-          path: dist
+          path: stage
+      - name: Bind archives, notes and image digest
+        run: |
+          python3 tools/release/release_payload.py prepare source "$SOURCE_COMMIT" "$TAG" "$IMAGE" "$DIGEST" stage/dist stage/angemedia-release-notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prepared-release
+          path: stage
+          if-no-files-found: error
+          overwrite: true
+
+  preview_release:
+    needs: [target, prepare_receipt]
+    if: ${{ !cancelled() && needs.prepare_receipt.result == 'success' && needs.target.outputs.mode == 'preview' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: release-notes
-          path: notes
-      - name: Prepare verified image reference and archive hashes
+          name: prepared-release
+          path: downloaded
+      - name: Reopen staged release without publishing
+        env:
+          TAG: ${{ needs.target.outputs.tag }}
+          SOURCE_COMMIT: ${{ needs.target.outputs.sha }}
         run: |
-          set -euo pipefail
-          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ && -n "$IMAGE" ]]
-          printf '\nDocker (linux/amd64, linux/arm64): `%s:%s` · `%s@%s`\n' "$IMAGE" "$GITHUB_REF_NAME" "$IMAGE" "$DIGEST" >> notes/angemedia-release-notes.md
-          cd dist
-          sha256sum "angemedia-gateway-${GITHUB_REF_NAME}.tar.gz" "angemedia-skill-${GITHUB_REF_NAME}.tar.gz" > SHA256SUMS
-      - name: Check whether the release is already public
-        id: receipt
-        run: |
-          set -euo pipefail
-          if result=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft' 2>&1); then
-            case "$result" in
-              true) echo "public=false" >> "$GITHUB_OUTPUT" ;;
-              false) echo "public=true" >> "$GITHUB_OUTPUT" ;;
-              *) exit 1 ;;
-            esac
-          else
-            [[ "$result" == *"release not found"* ]] || { echo "$result" >&2; exit 1; }
-            echo "public=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Verify existing public release without overwriting
-        if: steps.receipt.outputs.public == 'true'
-        run: |
-          set -euo pipefail
-          sha=$(git rev-parse 'HEAD^{commit}')
-          python3 tools/release/reconcile.py verify-public --tag "$GITHUB_REF_NAME" --digest "$DIGEST" --source-commit "$sha"
-      - name: Stage release as a draft
-        if: steps.receipt.outputs.public == 'false'
-        uses: softprops/action-gh-release@v2
+          python3 tools/release/release_payload.py verify . "$SOURCE_COMMIT" "$TAG" local/angemedia-preview 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' downloaded/dist downloaded/angemedia-release-notes.md
+
+  publish_release:
+    needs: [target, publish_docker, prepare_receipt]
+    if: github.event_name != 'pull_request' && (needs.target.outputs.mode == 'release' || needs.target.outputs.mode == 'recover')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.target.outputs.tag }}
+      SOURCE_COMMIT: ${{ needs.target.outputs.sha }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      IMAGE: ${{ vars.DOCKERHUB_REPOSITORY }}
+      DIGEST: ${{ needs.publish_docker.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v5
         with:
-          body_path: notes/angemedia-release-notes.md
-          files: |
-            dist/angemedia-gateway-${{ github.ref_name }}.tar.gz
-            dist/angemedia-skill-${{ github.ref_name }}.tar.gz
-            dist/SHA256SUMS
-          fail_on_unmatched_files: true
-          draft: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
-      - name: Read back assets before publishing
-        if: steps.receipt.outputs.public == 'false'
-        run: |
-          set -euo pipefail
-          mkdir downloaded
-          gh release download "$GITHUB_REF_NAME" --dir downloaded
-          if ! diff -qr dist downloaded >/dev/null; then
-            echo "Draft assets differ from staged release files; nothing was published" >&2; exit 1
-          fi
-          (cd downloaded && sha256sum -c ../dist/SHA256SUMS)
-          gh release edit "$GITHUB_REF_NAME" --draft=false
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.target.outputs.sha }}
+          path: source
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: prepared-release
+          path: staged
+      - uses: docker/setup-buildx-action@v3
+      - name: Stage, read back and publish verified release
+        run: bash tools/release/publish-draft.sh source staged/dist staged/angemedia-release-notes.md
+
+  latest_target:
+    needs: [target, publish_release]
+    if: >-
+      ${{ github.event_name != 'pull_request' && !cancelled() && needs.target.result == 'success' &&
+          (needs.target.outputs.mode == 'latest' || (needs.publish_release.result == 'success' && !contains(needs.target.outputs.tag, '-'))) }}
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.snapshot.outputs.tag }}
+      sha: ${{ steps.snapshot.outputs.source_sha }}
+      digest: ${{ steps.snapshot.outputs.digest }}
+    env:
+      IMAGE: ${{ vars.DOCKERHUB_REPOSITORY }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - id: snapshot
+        run: python3 tools/release/reconcile.py latest-snapshot
+
+  verify_latest:
+    needs: latest_target
+    if: ${{ github.event_name != 'pull_request' && !cancelled() && needs.latest_target.result == 'success' }}
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Verify current stable image on native hardware
+        env:
+          ARCH: ${{ matrix.arch }}
+          IMAGE: ${{ vars.DOCKERHUB_REPOSITORY }}
+          DIGEST: ${{ needs.latest_target.outputs.digest }}
+          SOURCE_COMMIT: ${{ needs.latest_target.outputs.sha }}
+          TAG: ${{ needs.latest_target.outputs.tag }}
+        run: bash tools/release/image-index.sh verify-child "$IMAGE" "$DIGEST" "$SOURCE_COMMIT" "$TAG" "$ARCH"
 
   promote_latest:
-    needs: [publish_release]
-    if: ${{ always() && !cancelled() && (github.event_name == 'workflow_dispatch' || (needs.publish_release.result == 'success' && !contains(github.ref_name, '-'))) }}
-    # The mutable alias belongs to the repository, not an individual release.
-    # A superseded pending job is safe: its replacement reconciles the current
-    # stable release after lock acquisition, regardless of the triggering tag.
+    needs: [latest_target, verify_latest]
+    if: ${{ github.event_name != 'pull_request' && !cancelled() && needs.latest_target.result == 'success' && needs.verify_latest.result == 'success' }}
     concurrency:
       group: docker-release-latest-${{ github.repository }}
       cancel-in-progress: false
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       IMAGE: ${{ vars.DOCKERHUB_REPOSITORY }}
+      DIGEST: ${{ needs.latest_target.outputs.digest }}
+      SOURCE_COMMIT: ${{ needs.latest_target.outputs.sha }}
+      TAG: ${{ needs.latest_target.outputs.tag }}
     steps:
       - uses: actions/checkout@v5
-      - uses: docker/setup-qemu-action@v3
         with:
-          platforms: arm64
+          persist-credentials: false
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: Reconcile the verified current stable release
-        run: python3 tools/release/reconcile.py reconcile
+      - name: Promote only the release verified by both native runners
+        run: python3 tools/release/reconcile.py checked-reconcile --tag "$TAG" --source-commit "$SOURCE_COMMIT" --digest "$DIGEST"

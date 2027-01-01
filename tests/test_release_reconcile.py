@@ -58,9 +58,10 @@ class FakeRegistry:
                 if value == "latest":
                     return self.latest
                 return ("sha256:" + "f" * 64) if self.mismatch else DIGESTS[value]
-            assert mode == "verify"
-            sha, tag = extra
-            assert sha == SHAS[tag] and value == DIGESTS[tag]
+            assert mode == "verify-index"
+            sha, = extra
+            tag = next(t for t in TAGS if DIGESTS[t] == value)
+            assert sha == SHAS[tag]
             self.verifications.append(tag)
             return ""
         if args[:5] == ("docker", "buildx", "imagetools", "create", "--tag"):
@@ -87,10 +88,19 @@ class ReconcileReleaseTest(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    @staticmethod
+    def _tested(tag):
+        return R.Receipt(tag, DIGESTS[tag]), SHAS[tag]
+
     def test_publication_moves_twice_during_old_writer(self):
         f = self.fake
         f.on_write = lambda: setattr(f, "current", TAGS[min(TAGS.index(f.current) + 1, 2)])
-        R.reconcile_latest(IMAGE)
+        # The old writer may only publish its own tested snapshot, never
+        # opportunistically promote the next, not-yet-native-tested release.
+        for tag in TAGS[:2]:
+            with self.assertRaisesRegex(RuntimeError, "rerun the reconciliation"):
+                R.reconcile_latest(IMAGE, self._tested(tag))
+        R.reconcile_latest(IMAGE, self._tested(TAGS[2]))
         self.assertEqual(f.latest, DIGESTS[TAGS[2]])
         self.assertEqual(f.writes, [DIGESTS[t] for t in TAGS])
         self.assertEqual(f.verifications, TAGS)
@@ -98,21 +108,24 @@ class ReconcileReleaseTest(unittest.TestCase):
     def test_pending_jobs_superseded_and_idempotent(self):
         f = self.fake
         f.current = TAGS[2]  # both earlier pending jobs disappeared
-        f.latest = DIGESTS[TAGS[0]]
-        R.reconcile_latest(IMAGE)
-        R.reconcile_latest(IMAGE)
+        with self.assertRaisesRegex(RuntimeError, "rerun the reconciliation"):
+            R.reconcile_latest(IMAGE, self._tested(TAGS[0]))
+        self.assertEqual(f.writes, [])
+        self.assertEqual(f.verifications, [])
+        R.reconcile_latest(IMAGE, self._tested(TAGS[2]))
+        R.reconcile_latest(IMAGE, self._tested(TAGS[2]))
         self.assertEqual(f.writes, [DIGESTS[TAGS[2]]])
 
     def test_wrong_latest_readback_is_not_success(self):
         self.fake.bad_readback = True
         with self.assertRaisesRegex(RuntimeError, "rerun the reconciliation"):
-            R.reconcile_latest(IMAGE)
-        self.assertEqual(len(self.fake.writes), 3)
+            R.reconcile_latest(IMAGE, self._tested(TAGS[0]))
+        self.assertEqual(self.fake.writes, [DIGESTS[TAGS[0]]])
 
     def test_version_receipt_mismatch_never_relabels(self):
         self.fake.mismatch = True
         with self.assertRaisesRegex(RuntimeError, "recorded digest differ"):
-            R.reconcile_latest(IMAGE)
+            R.reconcile_latest(IMAGE, self._tested(TAGS[0]))
         self.assertEqual(self.fake.writes, [])
         self.assertEqual(self.fake.downloads, [])
 
@@ -133,7 +146,7 @@ class ReconcileReleaseTest(unittest.TestCase):
             "tagName": "v3.0.0-beta.1", "isDraft": False, "isPrerelease": True, "body": "",
         })):
             with self.assertRaisesRegex(RuntimeError, "stable"):
-                R.reconcile_latest(IMAGE)
+                R.reconcile_latest(IMAGE, self._tested(TAGS[0]))
         self.assertEqual(self.fake.writes, [])
 
     def test_annotated_tag_peels_to_commit(self):
@@ -147,7 +160,7 @@ class ReconcileReleaseTest(unittest.TestCase):
             "body": (f"Docker (linux/amd64, linux/arm64): `{IMAGE}:{TAGS[0]}` · `{IMAGE}@{DIGESTS[TAGS[0]]}`\n") * 2,
         })):
             with self.assertRaisesRegex(RuntimeError, "ambiguous"):
-                R.reconcile_latest(IMAGE)
+                R.reconcile_latest(IMAGE, self._tested(TAGS[0]))
         self.assertEqual(self.fake.writes, [])
 
 
@@ -187,26 +200,32 @@ class ReleaseWorkflowContractTest(unittest.TestCase):
         events = flow.get("on", flow.get(True))
         self.assertIn("workflow_dispatch", events)
         jobs = flow["jobs"]
-        self.assertEqual(jobs["build"]["if"], "github.event_name == 'push'")
+        self.assertIn("github.event.repository.default_branch", jobs["target"]["if"])
         job = jobs["promote_latest"]
         self.assertEqual(job["concurrency"]["group"], "docker-release-latest-${{ github.repository }}")
         self.assertIs(job["concurrency"]["cancel-in-progress"], False)
-        self.assertIn("github.event_name == 'workflow_dispatch'", job["if"])
-        self.assertNotIn("DIGEST", job["env"])
+        self.assertIn("publish_release", jobs["latest_target"]["needs"])
+        self.assertIn("needs.publish_release.result == 'success'", jobs["latest_target"]["if"])
+        self.assertIn("needs.target.outputs.mode == 'latest'", jobs["latest_target"]["if"])
+        self.assertIn("!contains(needs.target.outputs.tag, '-')", jobs["latest_target"]["if"])
+        self.assertIn("verify_latest", job["needs"])
+        self.assertIn("needs.verify_latest.result == 'success'", job["if"])
+        self.assertEqual(job["env"]["DIGEST"], "${{ needs.latest_target.outputs.digest }}")
         self.assertNotIn("GITHUB_REF_NAME", job["steps"][-1]["run"])
-        self.assertEqual(job["steps"][-1]["run"], "python3 tools/release/reconcile.py reconcile")
-        for job_name, other in jobs.items():
-            if job_name != "promote_latest":
-                self.assertFalse(any("tools/release/reconcile.py reconcile" in step.get("run", "") for step in other.get("steps", [])))
+        writers = [name for name, data in jobs.items() if any(
+            "reconcile.py checked-reconcile" in step.get("run", "") for step in data.get("steps", ())
+        )]
+        self.assertEqual(writers, ["promote_latest"])
 
     def test_recovery_path_checks_public_receipt_no_staging_or_edit(self):
         jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text("utf8"))["jobs"]
-        steps = jobs["publish_release"]["steps"]
-        checks = {item.get("name"): item for item in steps}
-        self.assertIn("verify-public", checks["Verify existing public release without overwriting"]["run"])
-        self.assertEqual(checks["Verify existing public release without overwriting"]["if"], "steps.receipt.outputs.public == 'true'")
-        self.assertEqual(checks["Stage release as a draft"]["if"], "steps.receipt.outputs.public == 'false'")
-        self.assertEqual(checks["Read back assets before publishing"]["if"], "steps.receipt.outputs.public == 'false'")
+        # The same immutable payload and publication helper handle a new
+        # release, a partially uploaded draft and a public read-only retry.
+        self.assertIn("prepare_receipt", jobs["publish_release"]["needs"])
+        runs = "\n".join(step.get("run", "") for step in jobs["publish_release"]["steps"])
+        self.assertIn("publish-draft.sh", runs)
+        self.assertNotIn("gh release edit", runs)
+        self.assertNotIn("--clobber", runs)
 
 
 if __name__ == "__main__":
