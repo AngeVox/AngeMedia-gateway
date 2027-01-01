@@ -146,28 +146,46 @@ def read_stable(image: str) -> tuple[Receipt, str]:
     return receipt, sha
 
 
-def reconcile_latest(image: str) -> None:
-    # There is deliberately NO triggering tag/digest input. A pending GitHub
-    # concurrency job may be replaced by another pending job; whichever runs
-    # next must reconcile the latest *published* stable version.
-    verified: set[tuple[Receipt, str]] = set()
-    for _ in range(3):
-        target = read_stable(image)
-        receipt, sha = target
-        if target not in verified:
-            validate_downloads(receipt, sha)
-            command("bash", str(HERE / "image-index.sh"), "verify", image, receipt.digest, sha, receipt.tag)
-            verified.add(target)
-        # A new release may appear while downloads/validation are in progress.
-        if read_stable(image) != target:
-            continue
-        if lookup(image, "latest") != receipt.digest:
-            command("docker", "buildx", "imagetools", "create", "--tag", image + ":latest", image + "@" + receipt.digest)
-        written = lookup(image, "latest")
-        if read_stable(image) == target and written == receipt.digest:
-            print(f"Verified latest: {receipt.tag} {receipt.digest}")
-            return
-    raise RuntimeError("Current release or latest digest changed during reconciliation; rerun the reconciliation job")
+def latest_snapshot(image: str) -> tuple[Receipt, str]:
+    """Resolve the current published stable release before native verification."""
+    receipt, sha = read_stable(image)
+    return receipt, sha
+
+
+def write_snapshot(image: str) -> None:
+    receipt, sha = latest_snapshot(image)
+    output = f"tag={receipt.tag}\nsource_sha={sha}\ndigest={receipt.digest}\n"
+    destination = os.getenv("GITHUB_OUTPUT")
+    if destination:
+        with open(destination, "a", encoding="utf-8") as stream:
+            stream.write(output)
+    else:
+        print(output, end="")
+
+
+def reconcile_latest(image: str, target: tuple[Receipt, str]) -> None:
+    """Promote only the exact digest already tested by both native jobs.
+
+    The workflow must require successful native verification jobs and hold the
+    shared latest concurrency lock for this step. External writers are not
+    serialized by that lock. A changed target needs another native verification,
+    not a retry using the old verification or a foreign-platform emulator.
+    """
+    receipt, sha = target
+    tag, digest = receipt.tag, receipt.digest
+    require(bool(re.fullmatch(TAG, tag) and SHA.fullmatch(sha) and DIGEST.fullmatch(digest)),
+            "Invalid verified stable snapshot")
+    changed = "Current release or latest digest changed during reconciliation; rerun the reconciliation job"
+    require(read_stable(image) == target, changed)
+    validate_downloads(receipt, sha)
+    command("bash", str(HERE / "image-index.sh"), "verify-index", image, digest, sha)
+    require(read_stable(image) == target, changed)
+    if lookup(image, "latest") != digest:
+        require(read_stable(image) == target, changed)
+        command("docker", "buildx", "imagetools", "create", "--tag", image + ":latest", image + "@" + digest)
+    written = lookup(image, "latest")
+    require(read_stable(image) == target and written == digest, changed)
+    print(f"Verified latest: {receipt.tag} {receipt.digest}")
 
 
 def verify_public(image: str, tag: str, digest: str, expected_sha: str) -> None:
@@ -182,7 +200,7 @@ def verify_public(image: str, tag: str, digest: str, expected_sha: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["reconcile", "verify-public"])
+    parser.add_argument("command", choices=["checked-reconcile", "latest-snapshot", "verify-public"])
     parser.add_argument("--image", default=os.getenv("IMAGE", ""))
     parser.add_argument("--tag")
     parser.add_argument("--digest")
@@ -192,8 +210,11 @@ def main() -> None:
     if args.command == "verify-public":
         require(bool(args.tag) and bool(args.digest) and bool(args.source_commit), "Specify tag, digest and source commit")
         verify_public(args.image, args.tag, args.digest, args.source_commit)
+    elif args.command == "latest-snapshot":
+        write_snapshot(args.image)
     else:
-        reconcile_latest(args.image)
+        require(bool(args.tag) and bool(args.digest) and bool(args.source_commit), "Specify tag, digest and source commit")
+        reconcile_latest(args.image, (Receipt(args.tag, args.digest), args.source_commit))
 
 
 if __name__ == "__main__":

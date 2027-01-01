@@ -82,19 +82,36 @@ class ReleaseMetadataTest(unittest.TestCase):
         ):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, release)
-        self.assertIn("angemedia-gateway-${{ github.ref_name }}.tar.gz", release)
-        self.assertIn("angemedia-skill-${{ github.ref_name }}.tar.gz", release)
-        self.assertIn("softprops/action-gh-release@v2", release)
+        packager = _text("tools/release/release_payload.py")
+        # The shared packager, also exercised with real archives in
+        # test_release_inputs, is the only source of release payloads.
+        self.assertIn("angemedia-", packager)
+        self.assertIn("SHA256SUMS", packager)
+        self.assertNotIn("softprops/action-gh-release@", release)
 
     def test_release_stages_assets_only_after_the_version_image_is_ready(self) -> None:
-        jobs = yaml.safe_load(_text(".github/workflows/release.yml"))["jobs"]
-        publisher, = [job for job in jobs.values() if any(
-            step.get("uses", "").startswith("softprops/action-gh-release@") for step in job.get("steps", [])
-        )]
+        flow = yaml.safe_load(_text(".github/workflows/release.yml"))
+        jobs = flow["jobs"]
+        self.assertIn("pull_request", flow.get("on", flow.get(True)))
         image_job, = [name for name, job in jobs.items() if job.get("uses") == "./.github/workflows/docker.yml"]
-        self.assertIn(image_job, publisher["needs"])
-        draft, = [step for step in publisher["steps"] if step.get("uses", "").startswith("softprops/action-gh-release@")]
-        self.assertIs(draft["with"]["draft"], True)
+        self.assertIn(image_job, jobs["prepare_receipt"]["needs"])
+        self.assertIn("prepare_receipt", jobs["publish_release"]["needs"])
+        self.assertIn("prepare_receipt", jobs["preview_release"]["needs"])
+        self.assertIn("needs.target.outputs.mode == 'preview'", jobs["preview_release"]["if"])
+        self.assertIn("github.event_name != 'pull_request'", jobs["publish_release"]["if"])
+        def artifact(step, action, name):
+            return step.get("uses", "").startswith(f"actions/{action}-artifact@") and step.get("with", {}).get("name") == name
+        self.assertTrue(any(artifact(step, "upload", "release-inputs") for step in jobs["build"]["steps"]))
+        steps = jobs["prepare_receipt"]["steps"]
+        self.assertTrue(any(artifact(step, "download", "release-inputs") for step in steps))
+        self.assertTrue(any(artifact(step, "upload", "prepared-release") for step in steps))
+        for key in ("preview_release", "publish_release"):
+            steps = jobs[key]["steps"]
+            self.assertTrue(any(artifact(step, "download", "prepared-release") for step in steps))
+        self.assertNotEqual(jobs["preview_release"].get("permissions", {}).get("contents"), "write")
+        self.assertEqual(jobs["publish_release"]["permissions"]["contents"], "write")
+        self.assertFalse(any("publish-draft.sh" in step.get("run", "") for step in jobs["preview_release"]["steps"]))
+        self.assertTrue(any("release_payload.py verify" in step.get("run", "") for step in jobs["preview_release"]["steps"]))
 
     def test_fnos_fresh_install_uses_local_queue_without_redis_app_dependency(self) -> None:
         manifest = _text("packaging/fnos/AngeMedia/manifest")

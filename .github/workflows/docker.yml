@@ -5,6 +5,7 @@ on:
     branches: [main, master]
     paths:
       - ".github/workflows/docker.yml"
+      - ".github/workflows/release.yml"
       - "Dockerfile"
       - ".dockerignore"
       - "requirements.txt"
@@ -16,175 +17,271 @@ on:
       - "LICENSE"
       - "tools/release/**"
   workflow_call:
+    inputs:
+      source_commit: {required: true, type: string}
+      version_tag: {required: true, type: string}
+      publish_mode: {required: true, type: string}
+      recovery_digest: {required: false, type: string}
     outputs:
-      image:
-        description: Verified DockerHub repository
-        value: ${{ jobs.docker.outputs.image }}
       digest:
         description: Verified multi-architecture index digest
-        value: ${{ jobs.docker.outputs.digest }}
+        value: ${{ jobs.publish.outputs.digest }}
     secrets:
-      DOCKERHUB_USERNAME:
-        required: true
-      DOCKERHUB_TOKEN:
-        required: true
+      DOCKERHUB_USERNAME: {required: true}
+      DOCKERHUB_TOKEN: {required: true}
   workflow_dispatch:
     inputs:
       push_image:
-        description: "Push the manually built image with the edge tag"
+        description: "Publish the native images together as edge"
         required: false
-        type: boolean
         default: false
+        type: boolean
+
+permissions:
+  contents: read
 
 env:
-  IMAGE_NAME: ${{ vars.DOCKERHUB_REPOSITORY != '' && vars.DOCKERHUB_REPOSITORY || 'local/angemedia-gateway' }}
-  PUBLISH_IMAGE: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push_image) }}
+  # The name is public configuration; never pass it through job outputs.
+  IMAGE: ${{ vars.DOCKERHUB_REPOSITORY }}
 
 jobs:
-  docker:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: read
-
+  prepare:
+    runs-on: ubuntu-24.04
     outputs:
-      image: ${{ steps.verified.outputs.image }}
-      digest: ${{ steps.verified.outputs.digest }}
+      mode: ${{ steps.plan.outputs.mode }}
+      source: ${{ steps.plan.outputs.source }}
+      version: ${{ steps.plan.outputs.version }}
+      existing: ${{ steps.lookup.outputs.digest }}
     steps:
       - uses: actions/checkout@v5
-
-      - name: Set up QEMU for ARM64 emulation
-        uses: docker/setup-qemu-action@v3
         with:
-          platforms: arm64
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Validate DockerHub settings
-        if: env.PUBLISH_IMAGE == 'true'
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve the release identity
+        id: plan
         env:
-          DOCKERHUB_REPOSITORY: ${{ vars.DOCKERHUB_REPOSITORY }}
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          MODE: ${{ inputs.publish_mode || (inputs.push_image && 'edge') || 'check' }}
+          SOURCE: ${{ inputs.source_commit }}
+          VERSION: ${{ inputs.version_tag }}
+          EXPECTED: ${{ inputs.recovery_digest }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          if [ -z "$DOCKERHUB_REPOSITORY" ]; then
-            echo "Set repository variable DOCKERHUB_REPOSITORY to your DockerHub image, for example: dockerhub-user/angemedia-gateway"
-            exit 1
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then [[ "$MODE" == check ]]; fi
+          case "$MODE" in
+            release|recover)
+              [[ "$SOURCE" =~ ^[a-f0-9]{40}$ ]]
+              [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]
+              if [[ "$MODE" == release ]]; then
+                [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "refs/tags/$VERSION" && -z "$EXPECTED" ]]
+              else
+                [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]
+                [[ "$EXPECTED" =~ ^sha256:[a-f0-9]{64}$ ]]
+              fi
+              SOURCE=$(bash tools/release/release-source.sh "$MODE" "$VERSION" "$SOURCE" resolve)
+              ;;
+            edge|check)
+              if [[ "$MODE" == edge ]]; then
+                [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]
+              fi
+              SOURCE=$(git rev-parse 'HEAD^{commit}')
+              VERSION=$(python3 -c 'from scripts.angemedia_gateway.version import __version__; print(__version__)')
+              ;;
+            *) exit 1 ;;
+          esac
+          if [[ "$MODE" != check && -z "$IMAGE" ]]; then
+            echo "Configure DOCKERHUB_REPOSITORY before publishing." >&2; exit 1
           fi
-          if [ -z "$DOCKERHUB_USERNAME" ] || [ -z "$DOCKERHUB_TOKEN" ]; then
-            echo "Set repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN"
-            exit 1
-          fi
-
-      - name: Log in to DockerHub
-        if: env.PUBLISH_IMAGE == 'true'
-        uses: docker/login-action@v3
+          printf 'mode=%s\nsource=%s\nversion=%s\n' "$MODE" "$SOURCE" "$VERSION" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+        with:
+          cache-binary: ${{ github.event_name == 'pull_request' }}
+        if: github.event_name != 'pull_request' && (steps.plan.outputs.mode == 'release' || steps.plan.outputs.mode == 'recover')
+      - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request' && (steps.plan.outputs.mode == 'release' || steps.plan.outputs.mode == 'recover')
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Resolve the checked-out commit
-        id: source
+      - name: Check for an existing immutable image
+        id: lookup
+        if: github.event_name != 'pull_request' && (steps.plan.outputs.mode == 'release' || steps.plan.outputs.mode == 'recover')
+        env:
+          MODE: ${{ steps.plan.outputs.mode }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          EXPECTED: ${{ inputs.recovery_digest }}
         run: |
           set -euo pipefail
-          sha=$(git rev-parse 'HEAD^{commit}')
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          digest=$(bash tools/release/image-index.sh lookup "$IMAGE" "$VERSION")
+          if [[ "$MODE" == recover && "$digest" != "$EXPECTED" ]]; then
+            echo "Recovery requires the exact existing image digest; nothing was published." >&2; exit 1
+          fi
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
 
-      - name: Docker metadata
+  native:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04, machine: x86_64}
+          - {arch: arm64, runner: ubuntu-24.04-arm, machine: aarch64}
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      MACHINE: ${{ matrix.machine }}
+      SOURCE: ${{ needs.prepare.outputs.source }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      MODE: ${{ needs.prepare.outputs.mode }}
+      EXISTING: ${{ needs.prepare.outputs.existing }}
+    steps:
+      # Control scripts belong to this workflow revision, not the recovered tag.
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Confirm runner architecture
+        run: test "$(uname -m)" = "$MACHINE"
+      - name: Bind native build to the workflow checkout
+        if: env.EXISTING == ''
+        run: |
+          set -euo pipefail
+          [[ "$MODE" != recover && "$(git rev-parse 'HEAD^{commit}')" == "$SOURCE" ]]
+      - uses: docker/setup-buildx-action@v3
+        with:
+          cache-binary: ${{ github.event_name == 'pull_request' }}
+      - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request' && env.MODE != 'check'
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Image metadata
         id: meta
+        if: env.EXISTING == ''
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.IMAGE_NAME }}
+          images: ${{ env.IMAGE || 'local/angemedia-gateway' }}
           flavor: latest=false
-          labels: |
-            org.opencontainers.image.revision=${{ steps.source.outputs.sha }}
-          tags: |
-            type=ref,event=pr
-            type=ref,event=tag,enable=${{ github.event_name == 'push' }}
-            type=raw,value=edge,enable=${{ github.event_name == 'workflow_dispatch' }}
-
-      - name: Check for a previously published version
-        id: existing
-        if: github.event_name == 'push'
-        run: |
-          set -euo pipefail
-          digest=$(bash tools/release/image-index.sh lookup "$IMAGE_NAME" "$GITHUB_REF_NAME")
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-
-      - name: Build multi-architecture image and optionally push
+          tags: type=raw,value=${{ env.VERSION }}
+          labels: org.opencontainers.image.revision=${{ env.SOURCE }}
+      - name: Build one native image
         id: build
-        if: github.event_name != 'pull_request' && (github.event_name != 'push' || steps.existing.outputs.digest == '')
+        if: env.EXISTING == ''
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'push' && env.PUBLISH_IMAGE == 'true' }}
-          outputs: ${{ github.event_name == 'push' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE_NAME) || '' }}
-          tags: ${{ github.event_name != 'push' && steps.meta.outputs.tags || '' }}
+          file: ./Dockerfile
+          platforms: linux/${{ matrix.arch }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      # A PR must exercise both actual runtime images, not just build layers.
-      # Load one architecture at a time without publishing anything.
-      - name: Build PR amd64 image
-        if: github.event_name == 'pull_request'
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile
-          platforms: linux/amd64
-          load: true
-          push: false
-          tags: local/angemedia-smoke:amd64
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=pr-amd64
-          cache-to: type=gha,scope=pr-amd64,mode=max
-
-      - name: Build PR arm64 image
-        if: github.event_name == 'pull_request'
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile
-          platforms: linux/arm64
-          load: true
-          push: false
-          tags: local/angemedia-smoke:arm64
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=pr-arm64
-          cache-to: type=gha,scope=pr-arm64,mode=max
-
-      - name: Smoke test both PR images
-        if: github.event_name == 'pull_request'
+          load: ${{ env.MODE == 'check' }}
+          tags: ${{ env.MODE == 'check' && format('local/angemedia-smoke:{0}', matrix.arch) || '' }}
+          outputs: ${{ github.event_name != 'pull_request' && env.MODE != 'check' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || '' }}
+          cache-from: ${{ github.event_name == 'pull_request' && format('type=gha,scope=native-{0}', matrix.arch) || '' }}
+          cache-to: ${{ github.event_name == 'pull_request' && format('type=gha,scope=native-{0},mode=max', matrix.arch) || '' }}
+      - name: Smoke test the native image
         env:
-          SOURCE_COMMIT: ${{ steps.source.outputs.sha }}
+          BUILT: ${{ steps.build.outputs.digest }}
         run: |
           set -euo pipefail
-          version=$(python3 -c 'from scripts.angemedia_gateway.version import __version__; print(__version__)')
-          for arch in amd64 arm64; do
-            bash tools/release/image-index.sh smoke "local/angemedia-smoke:$arch" "$arch" "$SOURCE_COMMIT" "$version"
-          done
-
-      - name: Verify both release platforms and publish the version tag
-        id: verified
-        if: github.event_name == 'push'
-        env:
-          INDEX_DIGEST: ${{ steps.existing.outputs.digest || steps.build.outputs.digest }}
-          SOURCE_COMMIT: ${{ steps.source.outputs.sha }}
-        run: |
-          set -euo pipefail
-          bash tools/release/image-index.sh verify "$IMAGE_NAME" "$INDEX_DIGEST" "$SOURCE_COMMIT" "$GITHUB_REF_NAME"
-          existing=$(bash tools/release/image-index.sh lookup "$IMAGE_NAME" "$GITHUB_REF_NAME")
-          if [[ -z "$existing" ]]; then
-            docker buildx imagetools create --tag "$IMAGE_NAME:$GITHUB_REF_NAME" "$IMAGE_NAME@$INDEX_DIGEST"
-          elif [[ "$existing" != "$INDEX_DIGEST" ]]; then
-            echo "Version tag already points to another image" >&2; exit 1
+          if [[ "$MODE" == check ]]; then
+            bash tools/release/image-index.sh smoke "local/angemedia-smoke:$ARCH" "$ARCH" "$SOURCE" "$VERSION"
+          else
+            [[ "$GITHUB_EVENT_NAME" != pull_request ]]
+            parent=${EXISTING:-$BUILT}
+            [[ "$parent" =~ ^sha256:[0-9a-f]{64}$ ]]
+            mkdir -p "$RUNNER_TEMP/receipt-$ARCH"
+            printf '%s\n' "$parent" > "$RUNNER_TEMP/receipt-$ARCH/parent"
+            bash tools/release/image-index.sh verify-child "$IMAGE" "$parent" "$SOURCE" "$VERSION" "$ARCH" "$RUNNER_TEMP/receipt-$ARCH/child"
           fi
-          published=$(bash tools/release/image-index.sh lookup "$IMAGE_NAME" "$GITHUB_REF_NAME")
-          [[ "$published" == "$INDEX_DIGEST" ]]
-          echo "image=$IMAGE_NAME" >> "$GITHUB_OUTPUT"
-          echo "digest=$INDEX_DIGEST" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request' && env.MODE != 'check'
+        with:
+          name: native-receipt-${{ matrix.arch }}
+          path: ${{ runner.temp }}/receipt-${{ matrix.arch }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  publish:
+    needs: [prepare, native]
+    if: github.event_name != 'pull_request' && needs.prepare.outputs.mode != 'check'
+    runs-on: ubuntu-24.04
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+    env:
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      SOURCE: ${{ needs.prepare.outputs.source }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      MODE: ${{ needs.prepare.outputs.mode }}
+      EXISTING: ${{ needs.prepare.outputs.existing }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+        with:
+          cache-binary: ${{ github.event_name == 'pull_request' }}
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-receipt-*
+          path: receipts
+      - name: Verify the native pair and publish without replacing a version
+        id: publish
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" != pull_request ]]
+          parents=()
+          children=()
+          for arch in amd64 arm64; do
+            receipt="receipts/native-receipt-$arch"
+            parent=$(cat "$receipt/parent"); child=$(cat "$receipt/child")
+            [[ "$parent" =~ ^sha256:[0-9a-f]{64}$ && "$child" =~ ^sha256:[0-9a-f]{64}$ ]]
+            if [[ -n "$EXISTING" ]]; then [[ "$parent" == "$EXISTING" ]]; fi
+            parents+=("$IMAGE@$parent"); children+=("$child")
+          done
+          index=tools/release/image-index.sh
+          check_source() {
+            if [[ "$MODE" != edge ]]; then
+              bash tools/release/release-source.sh "$MODE" "$VERSION" "$SOURCE" resolve > /dev/null
+              git fetch --no-tags origin "refs/tags/$VERSION"
+              [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$SOURCE" ]]
+            fi
+          }
+          if [[ -n "$EXISTING" ]]; then
+            check_source
+            [[ "$(bash "$index" lookup "$IMAGE" "$VERSION")" == "$EXISTING" ]]
+            digest=$EXISTING
+          else
+            [[ "$MODE" != recover ]]
+            if [[ "$MODE" == edge ]]; then target=edge; else target=$VERSION; fi
+            # Verify the exact runnable descriptors before assigning any public tag.
+            docker buildx imagetools create --dry-run "${parents[@]}" > candidate.json
+            actual=$(python3 tools/release/image-manifest.py children unused < candidate.json)
+            [[ "$actual" == "$(printf '%s\n' "${children[@]}")" ]]
+            check_source
+            if [[ "$MODE" == release ]]; then
+              current=$(bash "$index" lookup "$IMAGE" "$target")
+              [[ -z "$current" ]] || { echo "Version appeared during the build; refusing to overwrite." >&2; exit 1; }
+            fi
+            docker buildx imagetools create --metadata-file "$RUNNER_TEMP/index.json" --tag "$IMAGE:$target" "${parents[@]}"
+            digest=$(jq -er '.["containerimage.descriptor"].digest' "$RUNNER_TEMP/index.json")
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            [[ "$(bash "$index" lookup "$IMAGE" "$target")" == "$digest" ]]
+          fi
+          bash "$index" verify-index "$IMAGE" "$digest" "$SOURCE" "${children[@]}"
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+
+  # Retain the original protected PR check name across the native matrix split.
+  docker:
+    if: always() && github.event_name == 'pull_request'
+    needs: [prepare, native]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Confirm both native runners passed
+        env:
+          PREPARE: ${{ needs.prepare.result }}
+          NATIVE: ${{ needs.native.result }}
+        run: test "$PREPARE" = success && test "$NATIVE" = success

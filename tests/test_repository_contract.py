@@ -40,66 +40,51 @@ class RepositoryContractTest(unittest.TestCase):
         self.assertNotRegex(text, r"(?m)^ANGE_LLM_MODEL=gpt-4o-mini$")
 
     def test_release_workflow_excludes_runtime_and_development_files(self) -> None:
-        text = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-        self.assertIn('git archive --format=tar.gz --output="$gateway" "$GITHUB_SHA"', text)
-        guard = re.search(r"""tar tzf "\$gateway" \| grep -E '([^']+)'""", text)
-        self.assertIsNotNone(guard)
-        for path in [
-            ".env", "generated/", "uploads/", "output/", "DEVELOPMENT.md",
-            "AUDIT-LOCAL.md", "HANDOFF-LOCAL.md", "Draft-Release-Report.md",
-            "design-qa.md", "docs/assistant/EXECUTION_PLAN.md",
-        ]:
-            with self.subTest(path=path):
-                self.assertRegex(path, guard.group(1))
-        self.assertNotRegex(".env.example", guard.group(1))
+        # Runtime and private development paths are tested against actual
+        # git archives in test_release_inputs, not a duplicated grep pattern.
+        flow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertIn("release_payload.py package", flow)
+        self.assertIn("release_payload.py verify", flow)
+        self.assertNotIn("git archive", flow)
 
-    def test_docker_workflow_builds_multi_arch_images_with_qemu(self) -> None:
-        text = (ROOT / ".github" / "workflows" / "docker.yml").read_text(encoding="utf-8")
-        required = [
-            "docker/setup-qemu-action@v3",
-            "platforms: arm64",
-            "docker/setup-buildx-action@v3",
-            "docker/build-push-action@v6",
-            "platforms: linux/amd64,linux/arm64",
-        ]
-        for value in required:
-            with self.subTest(value=value):
-                self.assertIn(value, text)
-
-        self.assertLess(text.index("docker/setup-qemu-action@v3"), text.index("docker/setup-buildx-action@v3"))
-        self.assertLess(text.index("docker/setup-buildx-action@v3"), text.index("docker/build-push-action@v6"))
-
-        # The immutable release path publishes only a digest until both
-        # architecture checks have completed. Manual publication stays on edge.
+    def test_docker_workflow_uses_both_native_architectures(self) -> None:
+        text = (ROOT / ".github/workflows/docker.yml").read_text(encoding="utf-8")
+        self.assertNotIn("setup-qemu-action", text)
         workflow = yaml.safe_load(text)
-        steps = workflow["jobs"]["docker"]["steps"]
-        build, = [step for step in steps if step.get("id") == "build"]
-        self.assertNotIn("load", build["with"])
-        self.assertIn("github.event_name != 'pull_request'", build["if"])
-        self.assertEqual(build["with"]["platforms"], "linux/amd64,linux/arm64")
-        self.assertEqual(build["with"]["push"], "${{ github.event_name != 'push' && env.PUBLISH_IMAGE == 'true' }}")
-        self.assertEqual(build["with"]["tags"], "${{ github.event_name != 'push' && steps.meta.outputs.tags || '' }}")
-        self.assertEqual(build["with"]["outputs"], "${{ github.event_name == 'push' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE_NAME) || '' }}")
-        pr_builds = [step for step in steps if step.get("uses") == "docker/build-push-action@v6" and step.get("id") != "build"]
-        self.assertEqual({step["with"]["platforms"] for step in pr_builds}, {"linux/amd64", "linux/arm64"})
-        self.assertEqual(len(pr_builds), 2)
-        for step in pr_builds:
-            self.assertEqual(step["if"], "github.event_name == 'pull_request'")
-            self.assertIs(step["with"]["load"], True)
-            self.assertIs(step["with"]["push"], False)
-            self.assertEqual(step["with"]["tags"], "local/angemedia-smoke:" + step["with"]["platforms"].split("/")[1])
-        smoke, = [step for step in steps if step.get("name") == "Smoke test both PR images"]
-        self.assertEqual(smoke["if"], "github.event_name == 'pull_request'")
-        self.assertIn("for arch in amd64 arm64", smoke["run"])
-        self.assertIn('image-index.sh smoke "local/angemedia-smoke:$arch"', smoke["run"])
-        self.assertTrue(all(steps.index(step) < steps.index(smoke) for step in pr_builds))
-        metadata, = [step for step in steps if step.get("id") == "meta"]
-        self.assertIn("type=raw,value=edge", metadata["with"]["tags"])
-        self.assertNotIn("value=latest", metadata["with"]["tags"])
-        publish, = [step for step in steps if step.get("id") == "verified"]
-        self.assertEqual(publish["if"], "github.event_name == 'push'")
-        self.assertLess(publish["run"].index("image-index.sh verify"), publish["run"].index("imagetools create"))
-        self.assertIn('[[ "$published" == "$INDEX_DIGEST" ]]', publish["run"])
+        jobs = workflow["jobs"]
+        native = jobs["native"]
+        matrix = native["strategy"]["matrix"]["include"]
+        self.assertEqual({(item["arch"], item["runner"], item["machine"]) for item in matrix}, {
+            ("amd64", "ubuntu-24.04", "x86_64"), ("arm64", "ubuntu-24.04-arm", "aarch64"),
+        })
+        self.assertIn("matrix.runner", native["runs-on"])
+        runs = "\n".join(step.get("run", "") for step in native["steps"])
+        self.assertIn("uname -m", runs)
+        self.assertIn("image-index.sh smoke", runs)
+        self.assertIn("image-index.sh", runs)
+        self.assertIn("verify-child", runs)
+        builds = [step for step in native["steps"] if step.get("uses", "").startswith("docker/build-push-action@")]
+        self.assertEqual(len(builds), 1)
+        build, = builds
+        self.assertEqual(build["with"]["platforms"], "linux/${{ matrix.arch }}")
+        self.assertEqual(build["with"]["load"], "${{ env.MODE == 'check' }}")
+        self.assertNotIn("push", build["with"])
+        self.assertIn("github.event_name != 'pull_request' && env.MODE != 'check'", build["with"]["outputs"])
+        self.assertIn("|| ''", build["with"]["outputs"])
+        # Credentials are unavailable for PR and local checks.
+        for job in (jobs["prepare"], native):
+            for login in [step for step in job["steps"] if step.get("uses", "").startswith("docker/login-action@")]:
+                self.assertIn("github.event_name != 'pull_request'", login["if"])
+        self.assertIn("github.event_name != 'pull_request'", jobs["publish"]["if"])
+        self.assertIn("native", jobs["publish"]["needs"])
+        self.assertIn("prepare", jobs["publish"]["needs"])
+        self.assertIn("docker", jobs)
+        events = workflow.get("on", workflow.get(True))
+        self.assertEqual(set(events["workflow_call"]["outputs"]), {"digest"})
+        release_jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))["jobs"]
+        self.assertIn("vars.DOCKERHUB_REPOSITORY", release_jobs["prepare_receipt"]["env"]["IMAGE"])
+        self.assertEqual(release_jobs["publish_release"]["env"]["IMAGE"], "${{ vars.DOCKERHUB_REPOSITORY }}")
+        self.assertNotIn("outputs.image", (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
 
     def test_public_repository_has_no_development_handoff_docs(self) -> None:
         forbidden = []
